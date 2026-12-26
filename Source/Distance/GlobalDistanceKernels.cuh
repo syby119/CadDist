@@ -3,6 +3,7 @@
 // Private kernels for model validation, hierarchy construction, candidate
 // enumeration and queue transfers. Included by the host query implementation.
 #include "GlobalDistanceSearch.cuh"
+#include "ModelBvh.cuh"
 #include "DirectedRounding.cuh"
 #include <cub/device/device_reduce.cuh>
 #include <cub/device/device_scan.cuh>
@@ -116,21 +117,6 @@ static __device__ Scalar boxDistanceLower(SurfacePatchBox const& a, SurfacePatch
         addRoundedDown(multiplyRoundedDown(x, x), multiplyRoundedDown(y, y)), multiplyRoundedDown(z, z)));
 }
 
-static __device__ int2 leafRange(int leaf, int firstLeaf, int count) {
-    int start = 0;
-    for (int bit = firstLeaf >> 1; bit; bit >>= 1) {
-        int leftCount = count - count / 2;
-        if (leaf & bit) {
-            start += leftCount;
-            count /= 2;
-        }
-        else {
-            count = leftCount;
-        }
-    }
-    return {start, start + count};
-}
-
 static __device__ SurfacePatchDomain rootDomain(int triangle) {
     return {triangle, 0, {0, 0}, {1, 0}, {0, 1}};
 }
@@ -151,7 +137,7 @@ static __global__ void bvhLeavesKernel(int count, int firstLeaf, SurfacePatchBox
     if (i >= size_t(firstLeaf)) {
         return;
     }
-    auto range = leafRange(static_cast<int>(i), firstLeaf, count);
+    auto range = bvhTriangleRange(firstLeaf + unsigned(i), count);
     auto box = boxes[range.x];
     if (range.x + 1 < range.y) {
         box = unite(box, boxes[range.x + 1]);
@@ -189,7 +175,7 @@ static __global__ void seedPairsKernel(
         Scalar right = boxDistanceLower(box, nodes[2 * node + 1]);
         node = 2 * node + (right < left);
     }
-    auto range = leafRange(node - firstLeaf, firstLeaf, countB);
+    auto range = bvhTriangleRange(node, countB);
     int triangleB = range.x;
     if (range.x + 1 < range.y && boxDistanceLower(box, b[range.x + 1]) < boxDistanceLower(box, b[range.x])) {
         triangleB = range.x + 1;
@@ -252,8 +238,6 @@ struct InitialPairOutput {
 static __global__ void localCandidatePairsKernel(
     int countA,
     int countB,
-    int firstLeafA,
-    int firstLeafB,
     SurfacePatchBox const* boxesA,
     SurfacePatchBox const* boxesB,
     LocalCandidateView local,
@@ -266,8 +250,8 @@ static __global__ void localCandidatePairsKernel(
 
     // BVTT visits each leaf pair once. Keep frontier order so each OBB bound
     // remains paired with its patch even when a leaf holds only one triangle.
-    int2 ar = leafRange(local.nodeIndicesA[i] - firstLeafA, firstLeafA, countA);
-    int2 br = leafRange(local.nodeIndicesB[i] - firstLeafB, firstLeafB, countB);
+    int2 ar = bvhTriangleRange(local.nodeIndicesA[i], countA);
+    int2 br = bvhTriangleRange(local.nodeIndicesB[i], countB);
     if (output.rawCount) {
         atomicAdd(
             reinterpret_cast<unsigned long long*>(output.rawCount),
@@ -328,7 +312,7 @@ static __global__ void initialPairsKernel(
             node *= 2;
             continue;
         }
-        auto range = leafRange(node - firstLeaf, firstLeaf, countB);
+        auto range = bvhTriangleRange(node, countB);
         for (int j = range.x; j < range.y; ++j) {
             Scalar distance = boxDistanceLower(box, b[j]);
             if (distance >= upper) {

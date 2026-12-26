@@ -896,8 +896,6 @@ void GlobalDistanceSearch::generateInitialPairs(InitialPairOutput const& output)
         localCandidatePairsKernel<<<blocks, 128, 0, m_stream>>>(
             m_modelA.triangleCount,
             m_modelB.triangleCount,
-            firstHeapLeaf(m_modelA.triangleCount),
-            m_firstLeafB,
             m_boxesA,
             m_boxesB,
             *m_options.candidates,

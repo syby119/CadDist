@@ -2,20 +2,36 @@
 
 #include "Type.h"
 
-// Triangle range [start, end) covered by a leaf in the balanced model BVH.
-__host__ __device__ void getBvhLeafTriangleRange(int leafIndex, int depth, int triangleCount, int& start, int& end);
+#include <cuda/std/bit>
+#include <vector>
 
-void buildModelBvh(
-    int numTri,
-    float3 const* vtxs,
-    Scalar2 const* uvs,
-    BV const* bvs,
-    int const* triangleToSurface,
-    Scalar3 const* secondDerivativeBounds,
-    int& depth,
-    AlignedBox*& d_bvh,
-    float3*& d_vtxs,
-    Scalar2*& d_uvs,
-    BV*& d_bvs,
-    int*& d_triangleToSurface,
-    Scalar3*& d_secondDerivativeBounds);
+// CPU staging exists only while preparing and uploading one model.
+struct ModelPatches {
+    std::vector<float3> vertices;
+    std::vector<Scalar2> uvs;
+    std::vector<BV> bvs;
+    std::vector<Scalar3> secondDerivativeBounds;
+    std::vector<int> triangleToSurface;
+};
+
+// Upload all triangle attributes in the same BVH order. Mix requires an OBB
+// and a derivative bound for every patch, checked while assembling the model.
+void buildModelBvh(ModelPatches const& patches, ModelData& model);
+
+// The high bit of a one-based heap index marks the root. Each remaining
+// bit selects a child. The left child gets the extra triangle on odd splits.
+// Construction, candidate generation and paging must agree on [start, end).
+__host__ __device__ inline int2 bvhTriangleRange(unsigned node, int count) {
+    int start = 0;
+    for (unsigned bit = cuda::std::bit_floor(node) >> 1; bit; bit >>= 1) {
+        int left = count - count / 2;
+        if (node & bit) {
+            start += left;
+            count /= 2;
+        }
+        else {
+            count = left;
+        }
+    }
+    return {start, start + count};
+}

@@ -279,6 +279,32 @@ static void checkWorkspaceReuse() {
     require(std::abs(app.runMix().distanceSquared - 9) < 1e-4, "Invalid reservation invalidated the application");
 }
 
+static void checkUnequalTreeDepths() {
+    // Equal separation keeps every pair. A reaches its two leaves while B
+    // still has three levels to descend. Input order also forces the swap.
+    writePlane("shallow.ibrep2", 0, false, 0, 0, 3);
+    writePlane("deep.ibrep2", 3, false, 0, 0, 19);
+    DistanceQueryApp app("deep.ibrep2", "shallow.ibrep2");
+    LocalDistanceWorkspace workspace;
+    auto view = workspace.findCandidates(app.gpuModelA(), app.gpuModelB()).coverage;
+    require(view.leafPairCount == 2 * 16, "Unequal tree depths changed the number of leaf pairs");
+    std::array<int, 32> nodesA{}, nodesB{};
+    checkCuda(cudaMemcpy(nodesA.data(), view.nodeIndicesA, sizeof(nodesA), cudaMemcpyDeviceToHost));
+    checkCuda(cudaMemcpy(nodesB.data(), view.nodeIndicesB, sizeof(nodesB), cudaMemcpyDeviceToHost));
+    std::array<bool, 32> seen{};
+    for (size_t i = 0; i < seen.size(); ++i) {
+        int a = nodesA[i] - 2, b = nodesB[i] - 16;
+        require(a >= 0 && a < 2 && b >= 0 && b < 16, "BVTT descended past a leaf");
+        require(!seen[16 * a + b], "BVTT produced duplicate leaf pairs");
+        seen[16 * a + b] = true;
+    }
+    auto result = app.runMix();
+    require(
+        result.status == DistanceStatus::Converged && result.localInputPairCount == 3 * 19,
+        "Unequal leaf sizes lost real pairs or included padding");
+    near(result.distanceSquared, 9);
+}
+
 static void checkLocalBlockReduction() {
     // Odd leaf ranges and more than 128 work slots exercise both block-wide
     // reductions and inactive slots in partially filled leaf pairs. Every real pair has
@@ -627,6 +653,7 @@ int main(int argc, char** argv) {
         checkSurface();
         checkTrimChordError();
         checkWorkspaceReuse();
+        checkUnequalTreeDepths();
         checkLocalBlockReduction();
         checkLocalObbPruning();
         for (auto name : {"spin1.ibrep2", "spin2.ibrep2"}) {

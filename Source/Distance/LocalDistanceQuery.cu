@@ -75,16 +75,7 @@ LocalCandidates LocalDistanceWorkspace::findCandidates(ModelData const& modelA, 
             depth += levelsB;
             CHECK_CUDA(cudaMemset(m_frontierCount.data(), 0, sizeof(int)));
             traverseBvttKernel<<<blockCount(slots), localDistanceBlockSize>>>(
-                modelA,
-                modelB,
-                depth,
-                levelsA,
-                levelsB,
-                frontier,
-                count,
-                next,
-                m_frontierCount.data(),
-                m_witness.data());
+                modelA, modelB, levelsA, levelsB, frontier, count, next, m_frontierCount.data(), m_witness.data());
             m_frontierCount.copyToHost(&count);
             frontier = next;
         }

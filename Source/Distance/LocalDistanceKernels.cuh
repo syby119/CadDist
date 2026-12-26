@@ -240,7 +240,6 @@ initializeBvttRootKernel(ModelData modelA, ModelData modelB, Bvtt root, LocalDis
 static __global__ void traverseBvttKernel(
     ModelData modelA,
     ModelData modelB,
-    int depth,
     int levelsA,
     int levelsB,
     Bvtt input,
@@ -267,10 +266,8 @@ static __global__ void traverseBvttKernel(
         keep = lower2 <= upper2;
 
         // Sample the first triangle of each subtree for a cheaper incumbent.
-        int depthA = min(depth, modelA.bvhDepth);
-        int startA, endA, startB, endB;
-        getBvhLeafTriangleRange(nodeA - (1 << (depthA - 1)), depthA, modelA.triangleCount, startA, endA);
-        getBvhLeafTriangleRange(nodeB - (1 << (depth - 1)), depth, modelB.triangleCount, startB, endB);
+        int startA = bvhTriangleRange(nodeA, modelA.triangleCount).x;
+        int startB = bvhTriangleRange(nodeB, modelB.triangleCount).x;
         for (int i = 0; i < 3; ++i) {
             for (int j = 0; j < 3; ++j) {
                 float value = ggm::norm2(ggm::minus(modelA.vertices[startA * 3 + i], modelB.vertices[startB * 3 + j]));
@@ -306,11 +303,8 @@ static __device__ LocalDistanceWitness solveLocalCandidate(
     Scalar upper2,
     float* bounds) {
     int pair = slot / 4;
-    int2 ar, br;
-    getBvhLeafTriangleRange(
-        leaves.nodeIndicesA[pair] - (1 << (modelA.bvhDepth - 1)), modelA.bvhDepth, modelA.triangleCount, ar.x, ar.y);
-    getBvhLeafTriangleRange(
-        leaves.nodeIndicesB[pair] - (1 << (modelB.bvhDepth - 1)), modelB.bvhDepth, modelB.triangleCount, br.x, br.y);
+    auto ar = bvhTriangleRange(leaves.nodeIndicesA[pair], modelA.triangleCount);
+    auto br = bvhTriangleRange(leaves.nodeIndicesB[pair], modelB.triangleCount);
     int a = ar.x + (slot & 1);
     int b = br.x + ((slot >> 1) & 1);
     if (a >= ar.y || b >= br.y) {

@@ -1,12 +1,9 @@
 #include "ModelBvh.cuh"
 #include "Gpu/Buffer/Buffer.h"
-#include "Type.h"
 
 #include <algorithm>
 #include <array>
-#include <limits>
-#include <stdexcept>
-#include <vector>
+#include <bit>
 
 // Stable per-axis partitions produce one shared patch permutation for every
 // uploaded array. Keeping the ordering state together avoids parallel raw-array
@@ -102,166 +99,76 @@ private:
     std::vector<int> m_scratchIndices;
 };
 
-__host__ __device__ void getBvhLeafTriangleRange(int tid, int deep, int numTri, int& start, int& end) {
-    start = 0;
-    int length = numTri;
-    for (int i = deep - 2; i >= 0; i--) {
-        int lengthL = length - (length >> 1);
-        if (tid & (1 << i)) {
-            start += lengthL;
-            length >>= 1;
-        }
-        else {
-            length = lengthL;
-        }
-    }
-    end = start + length;
-}
-
 static __global__ void
-buildBvhNodeBoxesKernel(AlignedBox* nodes, float3* vtxs, BV* bvs, int* cnt, int deep, int numTri) {
-    int tid = threadIdx.x + blockIdx.x * blockDim.x;
-    if (tid >= (1 << (deep - 1))) {
+buildBvhNodeBoxesKernel(AlignedBox* nodes, BV const* boxes, int* childCounts, int firstLeaf, int triangleCount) {
+    int leaf = threadIdx.x + blockIdx.x * blockDim.x;
+    if (leaf >= firstLeaf) {
         return;
     }
 
-    int nodeId = tid + (1 << (deep - 1));
-    int leafId = tid;
-
-    int2 leaf;
-    getBvhLeafTriangleRange(leafId, deep, numTri, leaf.x, leaf.y);
-
-    AlignedBox box;
-    if (bvs == nullptr) {
-        box = AlignedBox(vtxs[leaf.x * 3]);
-        box += vtxs[leaf.x * 3 + 1];
-        box += vtxs[leaf.x * 3 + 2];
-        box.min = ggm::minus(box.min, float3{0.01f, 0.01f, 0.01f});
-        box.max = ggm::plus(box.max, float3{0.01f, 0.01f, 0.01f});
-        box.min = ggm::minus(
-            box.min, float3{0.002f * fabsf(box.min.x), 0.002f * fabsf(box.min.y), 0.002f * fabsf(box.min.z)});
-        box.max =
-            ggm::plus(box.max, float3{0.002f * fabsf(box.max.x), 0.002f * fabsf(box.max.y), 0.002f * fabsf(box.max.z)});
-        if (leaf.x + 1 < leaf.y) {
-            box += vtxs[leaf.x * 3 + 3];
-            box += vtxs[leaf.x * 3 + 4];
-            box += vtxs[leaf.x * 3 + 5];
-            box.min = ggm::minus(box.min, float3{0.01f, 0.01f, 0.01f});
-            box.max = ggm::plus(box.max, float3{0.01f, 0.01f, 0.01f});
-            box.min = ggm::minus(
-                box.min, float3{0.002f * fabsf(box.min.x), 0.002f * fabsf(box.min.y), 0.002f * fabsf(box.min.z)});
-            box.max = ggm::plus(
-                box.max, float3{0.002f * fabsf(box.max.x), 0.002f * fabsf(box.max.y), 0.002f * fabsf(box.max.z)});
+    int nodeId = firstLeaf + leaf;
+    auto range = bvhTriangleRange(nodeId, triangleCount);
+    AlignedBox box(boxes[range.x].getCorner(0));
+    for (int i = range.x; i < range.y; ++i) {
+        for (int corner = 0; corner < 8; ++corner) {
+            box += boxes[i].getCorner(corner);
         }
     }
-    else {
-        BV bv = bvs[leaf.x];
-        box = AlignedBox(bv.getCorner(0));
-        for (int i = 1; i < 8; ++i) {
-            box += bv.getCorner(i);
-        }
-
-        if (leaf.x + 1 < leaf.y) {
-            bv = bvs[leaf.x + 1];
-            for (int i = 0; i < 8; ++i) {
-                box += bv.getCorner(i);
-            }
-        }
-    }
-
     nodes[nodeId] = box;
 
-    int ret;
     while (nodeId > 1) {
         __threadfence();
         int parentId = (nodeId >> 1);
-        ret = atomicAdd(cnt + parentId, 1);
-        // The first child stops; the second observes its sibling after the
-        // fence and alone publishes their union to the parent.
-        if (ret % 2 == 0) {
+        // First child stops. The second sees both published boxes after the fence.
+        if (atomicAdd(childCounts + parentId, 1) == 0) {
             break;
         }
-        else {
-            box += nodes[nodeId ^ 1];
-        }
+        box += nodes[nodeId ^ 1];
         nodes[parentId] = box;
         nodeId = parentId;
     }
 }
 
-void buildModelBvh(
-    int numTri,
-    float3 const* vtxs,
-    Scalar2 const* uvs,
-    BV const* bvs,
-    int const* triangleToSurface,
-    Scalar3 const* secondDerivativeBounds,
-    int& depth,
-    AlignedBox*& d_bvh,
-    float3*& d_vtxs,
-    Scalar2*& d_uvs,
-    BV*& d_bvs,
-    int*& d_triangleToSurface,
-    Scalar3*& d_secondDerivativeBounds) {
-    if (numTri <= 0 || numTri > std::numeric_limits<int>::max() / 3) {
-        throw std::invalid_argument("Triangle count exceeds the supported vertex index range");
+// Vertices and UVs move in triples. All other arrays have one entry per
+// triangle. Stage one attribute at a time to avoid a second full host model.
+template <int Stride = 1, typename T>
+static gpu::Buffer<T> uploadInBvhOrder(std::vector<T> const& values, std::vector<int> const& order) {
+    std::vector<T> sorted(values.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        std::copy_n(values.data() + Stride * order[i], Stride, sorted.data() + Stride * i);
     }
-    depth = 0;
-    for (int temp = numTri; temp; temp /= 2) {
-        ++depth;
-    }
-    size_t const nodeCount = size_t{1} << depth;
-    size_t const leafCount = size_t{1} << (depth - 1);
-    size_t const vertexCount = size_t(numTri) * 3;
+    gpu::Buffer<T> device(sorted.size());
+    device.copyFromHost(sorted.data());
+    return device;
+}
 
-    BvhLeafOrdering ordering(vtxs, numTri);
-
-    std::vector<float3> sortedVtxs(vertexCount);
-    std::vector<Scalar2> sortedUvs(vertexCount);
-    std::vector<BV> sortedBvs(bvs ? numTri : 0);
-    std::vector<int> sortedSurfaceIndices(numTri);
-    std::vector<Scalar3> sortedBounds(numTri);
+void buildModelBvh(ModelPatches const& patches, ModelData& model) {
+    int triangleCount = static_cast<int>(patches.bvs.size());
+    int depth = std::bit_width(unsigned(triangleCount));
+    int firstLeaf = 1 << (depth - 1);
+    BvhLeafOrdering ordering(patches.vertices.data(), triangleCount);
     ordering.build(depth);
-    auto const& triangleOrder = ordering.triangleOrder();
+    auto const& order = ordering.triangleOrder();
 
-    for (int i = 0; i < numTri; ++i) {
-        int tri = triangleOrder[i];
-        for (int j = 0; j < 3; ++j) {
-            sortedVtxs[i * 3 + j] = vtxs[tri * 3 + j];
-            sortedUvs[i * 3 + j] = uvs[tri * 3 + j];
-        }
-        if (bvs) {
-            sortedBvs[i] = bvs[tri];
-        }
-        sortedSurfaceIndices[i] = triangleToSurface[tri];
-        sortedBounds[i] = secondDerivativeBounds[tri];
-    }
-
-    gpu::Buffer<AlignedBox> bvh(nodeCount);
-    gpu::Buffer<float3> vertices(vertexCount);
-    gpu::Buffer<Scalar2> parameters(vertexCount);
-    gpu::Buffer<int> surfaceIndices(numTri);
-    gpu::Buffer<Scalar3> derivativeBounds(numTri);
-    gpu::Buffer<BV> boxes(bvs ? numTri : 0);
-    gpu::Buffer<int> mutex(leafCount);
-
-    vertices.copyFromHost(sortedVtxs.data());
-    parameters.copyFromHost(sortedUvs.data());
-    surfaceIndices.copyFromHost(sortedSurfaceIndices.data());
-    derivativeBounds.copyFromHost(sortedBounds.data());
-    if (boxes) {
-        boxes.copyFromHost(sortedBvs.data());
-    }
-
-    CHECK_CUDA(cudaMemset(mutex.data(), 0, mutex.sizeBytes()));
-    buildBvhNodeBoxesKernel<<<(leafCount + 127u) / 128u, 128>>>(
-        bvh.data(), vertices.data(), boxes.data(), mutex.data(), depth, numTri);
+    auto vertices = uploadInBvhOrder<3>(patches.vertices, order);
+    auto parameters = uploadInBvhOrder<3>(patches.uvs, order);
+    auto surfaceIndices = uploadInBvhOrder(patches.triangleToSurface, order);
+    auto derivativeBounds = uploadInBvhOrder(patches.secondDerivativeBounds, order);
+    auto boxes = uploadInBvhOrder(patches.bvs, order);
+    gpu::Buffer<AlignedBox> bvh(2 * size_t(firstLeaf));
+    gpu::Buffer<int> childCounts(firstLeaf);
+    CHECK_CUDA(cudaMemset(childCounts.data(), 0, childCounts.sizeBytes()));
+    buildBvhNodeBoxesKernel<<<(firstLeaf + 127) / 128, 128>>>(
+        bvh.data(), boxes.data(), childCounts.data(), firstLeaf, triangleCount);
     CHECK_CUDA(cudaDeviceSynchronize());
 
-    d_bvh = bvh.release();
-    d_vtxs = vertices.release();
-    d_uvs = parameters.release();
-    d_triangleToSurface = surfaceIndices.release();
-    d_secondDerivativeBounds = derivativeBounds.release();
-    d_bvs = boxes.release();
+    // Transfer ownership only after every allocation and the build succeed.
+    model.triangleCount = triangleCount;
+    model.bvhDepth = depth;
+    model.bvh = bvh.release();
+    model.vertices = vertices.release();
+    model.uvs = parameters.release();
+    model.triangleToSurface = surfaceIndices.release();
+    model.secondDerivativeBounds = derivativeBounds.release();
+    model.bvs = boxes.release();
 }

@@ -79,15 +79,6 @@ static void destroyGpuSurfaces(NurbsSurface**& surfaces, int count) noexcept {
     LOG_CUDA(cudaFree(std::exchange(surfaces, nullptr)));
 }
 
-// CPU staging exists only while preparing and uploading one model.
-struct ModelPatches {
-    std::vector<float3> vertices;
-    std::vector<Scalar2> uvs;
-    std::vector<BV> bvs;
-    std::vector<Scalar3> secondDerivativeBounds;
-    std::vector<int> triangleToSurface;
-};
-
 static ModelPatches assembleModelPatches(std::vector<BRepFace> const& faces) {
     size_t totalPositions = 0;
     for (auto const& face : faces) {
@@ -104,8 +95,8 @@ static ModelPatches assembleModelPatches(std::vector<BRepFace> const& faces) {
         totalPositions += face.positions.size();
     }
 
-    if (totalPositions == 0 || totalPositions % 3 != 0) {
-        throw std::runtime_error("Invalid IBrep model: total vertex count is not a multiple of 3");
+    if (totalPositions == 0) {
+        throw std::runtime_error("Invalid IBrep model: no triangles");
     }
 
     if (totalPositions > static_cast<size_t>(std::numeric_limits<int>::max())) {
@@ -114,11 +105,13 @@ static ModelPatches assembleModelPatches(std::vector<BRepFace> const& faces) {
 
     size_t triCount = totalPositions / 3;
     ModelPatches patches;
-    patches.vertices.resize(totalPositions);
-    patches.uvs.resize(totalPositions);
-    patches.bvs.resize(triCount);
-    patches.secondDerivativeBounds.resize(triCount);
-    patches.triangleToSurface.resize(triCount);
+    patches.vertices.reserve(totalPositions);
+    patches.uvs.reserve(totalPositions);
+    patches.bvs.reserve(triCount);
+    patches.secondDerivativeBounds.reserve(triCount);
+    patches.triangleToSurface.reserve(triCount);
+
+    // Rounding down a saved derivative bound could shrink the patch enclosure.
     auto upperBound = [](double value) {
         Scalar converted = static_cast<Scalar>(value);
         if (static_cast<double>(converted) < value) {
@@ -127,33 +120,15 @@ static ModelPatches assembleModelPatches(std::vector<BRepFace> const& faces) {
         return converted;
     };
 
-    size_t index = 0;
     for (auto const& face : faces) {
-        for (size_t i = 0; i < face.positions.size(); ++i) {
-            if (index >= totalPositions) [[unlikely]] {
-                throw std::runtime_error("Internal error: index exceeds allocated buffer");
-            }
-
-            auto const& p = face.positions[i];
-            auto const& uv = face.uvs[i];
-            patches.vertices[index].x = p.x;
-            patches.vertices[index].y = p.y;
-            patches.vertices[index].z = p.z;
-
-            patches.uvs[index].x = Scalar(uv.x);
-            patches.uvs[index].y = Scalar(uv.y);
-
-            if ((index % 3) == 0) {
-                size_t triIdx = index / 3;
-                patches.triangleToSurface[triIdx] = face.tag;
-                auto bound = face.secondDerivativeBounds[i / 3];
-                patches.secondDerivativeBounds[triIdx] = {
-                    upperBound(bound.x), upperBound(bound.y), upperBound(bound.z)
-                };
-                patches.bvs[triIdx] = face.bvs[i / 3];
-            }
-
-            ++index;
+        patches.vertices.insert(patches.vertices.end(), face.positions.begin(), face.positions.end());
+        for (auto uv : face.uvs) {
+            patches.uvs.push_back({Scalar(uv.x), Scalar(uv.y)});
+        }
+        patches.bvs.insert(patches.bvs.end(), face.bvs.begin(), face.bvs.end());
+        patches.triangleToSurface.insert(patches.triangleToSurface.end(), face.bvs.size(), int(face.tag));
+        for (auto bound : face.secondDerivativeBounds) {
+            patches.secondDerivativeBounds.push_back({upperBound(bound.x), upperBound(bound.y), upperBound(bound.z)});
         }
     }
 
@@ -183,23 +158,9 @@ DistanceQueryApp::DistanceQueryApp(std::string const& ibrep1, std::string const&
 void DistanceQueryApp::loadModel(ModelData& model, std::string const& path) {
     auto faces = loadBrepModel(path);
     auto patches = assembleModelPatches(faces);
-    model.triangleCount = static_cast<int>(patches.vertices.size() / 3);
     model.surfaces = createGpuSurfaces(faces);
     model.surfaceCount = static_cast<int>(faces.size());
-    buildModelBvh(
-        model.triangleCount,
-        patches.vertices.data(),
-        patches.uvs.data(),
-        patches.bvs.data(),
-        patches.triangleToSurface.data(),
-        patches.secondDerivativeBounds.data(),
-        model.bvhDepth,
-        model.bvh,
-        model.vertices,
-        model.uvs,
-        model.bvs,
-        model.triangleToSurface,
-        model.secondDerivativeBounds);
+    buildModelBvh(patches, model);
 }
 
 DistanceQueryApp::~DistanceQueryApp() noexcept {

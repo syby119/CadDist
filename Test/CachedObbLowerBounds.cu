@@ -68,10 +68,8 @@ static Output enumerate(
     CHECK_CUDA(cudaMemcpy(squared.data(), cache.data(), sizeof(cache), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemset(raw.data(), 0, sizeof(uint64_t)));
     LocalCandidateView local{deviceNodes.data(), deviceNodes.data() + 1, 1, squared.data()};
-    int first = multipleTriangles ? 2 : 1;
     InitialPairOutput output{counts.data(), lower.data(), raw.data()};
-    localCandidatePairsKernel<<<1, 32>>>(
-        count, count, first, first, boxesA.data(), boxesB.data(), local, upper, output);
+    localCandidatePairsKernel<<<1, 32>>>(count, count, boxesA.data(), boxesB.data(), local, upper, output);
     CHECK_CUDA(cudaGetLastError());
     Output result{};
     counts.copyToHost(&result.count);
@@ -90,8 +88,7 @@ static Output enumerate(
     output.begin = pageBegin;
     output.end = pageEnd;
     output.inheritedLower = inherited;
-    localCandidatePairsKernel<<<1, 32>>>(
-        count, count, first, first, boxesA.data(), boxesB.data(), local, upper, output);
+    localCandidatePairsKernel<<<1, 32>>>(count, count, boxesA.data(), boxesB.data(), local, upper, output);
     CHECK_CUDA(cudaGetLastError());
     uint64_t emittedCount = 0;
     counts.copyToHost(&emittedCount);
