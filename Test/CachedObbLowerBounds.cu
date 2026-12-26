@@ -39,35 +39,36 @@ static Output enumerate(
     std::array<float, 4> cache,
     Scalar boxLower = 0,
     Scalar upper = 10,
-    bool leafKeys = false,
+    bool multipleTriangles = false,
     int leafB = 2,
     bool useCache = true,
     uint64_t pageBegin = 0,
     uint64_t pageEnd = 4,
     Scalar inherited = 0) {
-    int const count = leafKeys ? 3 : 1;
+    int const count = multipleTriangles ? 3 : 1;
     std::vector<SurfacePatchBox> a(count, {{0, 0, 0}, {1, 1, 1}, PatchPairBoundsStatus::Valid});
     std::vector<SurfacePatchBox> b(count, {{1 + boxLower, 0, 0}, {2 + boxLower, 1, 1}, PatchPairBoundsStatus::Valid});
     if (boxLower == 0) {
         b = a;
     }
-    uint64_t const key = leafKeys ? (uint64_t(2) << 32) | uint32_t(leafB) : (uint64_t(1) << 32) | 1;
+    int nodes[2]{multipleTriangles ? 2 : 1, multipleTriangles ? leafB : 1};
+    gpu::Buffer<int> deviceNodes(2);
     gpu::Buffer<SurfacePatchBox> boxesA(count), boxesB(count);
-    gpu::Buffer<uint64_t> keys(1), counts(1), offsets(2), raw(1);
+    gpu::Buffer<uint64_t> counts(1), offsets(2), raw(1);
     gpu::Buffer<float> squared(cache.size());
     gpu::Buffer<Scalar> lower(1), squareOutput(4);
     gpu::Buffer<SurfacePatchPair> pairs(4);
     gpu::Buffer<PatchPairDistanceBounds> bounds(4);
     CHECK_CUDA(cudaMemcpy(boxesA.data(), a.data(), a.size() * sizeof(a[0]), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(boxesB.data(), b.data(), b.size() * sizeof(b[0]), cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(keys.data(), &key, sizeof(key), cudaMemcpyHostToDevice));
+    deviceNodes.copyFromHost(nodes);
     if (!useCache) {
         cache.fill(-1);
     }
     CHECK_CUDA(cudaMemcpy(squared.data(), cache.data(), sizeof(cache), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemset(raw.data(), 0, sizeof(uint64_t)));
-    LocalCandidateView local{keys.data(), 1, squared.data()};
-    int first = leafKeys ? 2 : 1;
+    LocalCandidateView local{deviceNodes.data(), deviceNodes.data() + 1, 1, squared.data()};
+    int first = multipleTriangles ? 2 : 1;
     InitialPairOutput output{counts.data(), lower.data(), raw.data()};
     localCandidatePairsKernel<<<1, 32>>>(
         count, count, first, first, boxesA.data(), boxesB.data(), local, upper, output);

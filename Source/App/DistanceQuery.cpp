@@ -160,10 +160,13 @@ static ModelPatches assembleModelPatches(std::vector<BRepFace> const& faces) {
     return patches;
 }
 
-DistanceQueryApp::DistanceQueryApp(std::string const& ibrep1, std::string const& ibrep2) {
+DistanceQueryApp::DistanceQueryApp(std::string const& ibrep1, std::string const& ibrep2)
+    : m_localWorkspace(std::make_unique<LocalDistanceWorkspace>())
+    , m_globalWorkspace(std::make_unique<GlobalDistanceWorkspace>()) {
     try {
         loadModel(m_modelA, ibrep1);
         loadModel(m_modelB, ibrep2);
+        // Traverse both trees until A reaches its leaves, then descend B alone.
         if (m_modelA.triangleCount > m_modelB.triangleCount) {
             std::swap(m_modelA, m_modelB);
         }
@@ -208,20 +211,7 @@ void DistanceQueryApp::reserveQueryMemory(MixOptions const& options, size_t loca
         throw std::invalid_argument("Invalid query memory capacity");
     }
 
-    if (!m_localWorkspace) {
-        m_localWorkspace = std::make_unique<LocalDistanceWorkspace>();
-    }
-
-    if (!m_localCandidateCache) {
-        m_localCandidateCache = std::make_unique<LocalCandidateCache>();
-    }
-
-    if (!m_globalWorkspace) {
-        m_globalWorkspace = std::make_unique<GlobalDistanceWorkspace>();
-    }
-
     m_localWorkspace->reserve(localCandidateCapacity);
-    m_localCandidateCache->reserve(localCandidateCapacity, 4 * localCandidateCapacity);
     int capacity = options.adaptiveQueueCapacity ? std::min(options.queueCapacity, 262144) : options.queueCapacity;
     m_globalWorkspace->reserve(
         m_modelA.triangleCount, m_modelB.triangleCount, capacity, static_cast<int>(localCandidateCapacity));
@@ -241,27 +231,22 @@ MixResult DistanceQueryApp::runMix(MixOptions const& options) {
     configured.modelRootB = m_modelB.bvh + 1;
 
     auto started = std::chrono::steady_clock::now();
-    LocalDistanceResult local{};
-    bool localFailed = false;
+    float localGpuTimeMs = 0;
     try {
-        // Only the parameter witness is needed here. Its XYZ positions and
-        // distance are recomputed on the surfaces before accepting the upper bound.
-        findLocalCandidates(m_modelA, m_modelB, local, {}, m_localCandidateCache.get(), m_localWorkspace.get(), false);
-        configured.candidates = m_localCandidateCache->view();
-        auto const& witness = local.witness;
-        if (witness.triangleA >= 0 && witness.triangleB >= 0) {
-            configured.initialGuess = {0, witness.triangleA, witness.triangleB, witness.baryA, witness.baryB};
-        }
+        auto local = m_localWorkspace->findCandidates(m_modelA, m_modelB);
+        // The workspace owns these arrays through synchronous refinement.
+        configured.candidates = local.coverage;
+        configured.initialGuess = local.initialGuess;
+        localGpuTimeMs = local.gpuTimeMs;
     }
     catch (std::overflow_error const&) {
-        localFailed = true;
+        // A partial frontier cannot establish which pairs were excluded.
     }
     catch (std::runtime_error const& error) {
         if (std::string_view(error.what()).find("cudaErrorMemoryAllocation") == std::string_view::npos) {
             throw;
         }
         (void)cudaGetLastError();
-        localFailed = true;
     }
 
     // When the candidate frontier overflowed, no exclusions are inherited.
@@ -270,8 +255,8 @@ MixResult DistanceQueryApp::runMix(MixOptions const& options) {
         std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - started).count();
     auto result = refineDistanceBounds(m_modelA, m_modelB, configured, nullptr, m_globalWorkspace.get());
     result.localTimeMs = localTimeMs;
-    result.localGpuTimeMs = local.gpuTimeMs;
-    result.localInitializationFailed = localFailed;
+    result.localGpuTimeMs = localGpuTimeMs;
+    result.localInitializationFailed = !configured.candidates;
     result.totalTimeMs = result.globalTimeMs + localTimeMs;
     return result;
 }
@@ -302,7 +287,6 @@ void DistanceQueryApp::releaseModel(ModelData& model) noexcept {
 void DistanceQueryApp::release() noexcept {
     m_globalWorkspace.reset();
     m_localWorkspace.reset();
-    m_localCandidateCache.reset();
     releaseModel(m_modelA);
     releaseModel(m_modelB);
 }

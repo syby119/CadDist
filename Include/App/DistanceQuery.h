@@ -6,7 +6,6 @@
 #include <memory>
 #include <string>
 
-class LocalCandidateCache;
 class LocalDistanceWorkspace;
 class GlobalDistanceWorkspace;
 
@@ -37,9 +36,8 @@ private:
     ModelData m_modelA;
     ModelData m_modelB;
 
-    // Persistent query workspaces and Local-to-Global handoff.
+    // Each stage retains its own device storage across synchronous queries.
     std::unique_ptr<LocalDistanceWorkspace> m_localWorkspace;
-    std::unique_ptr<LocalCandidateCache> m_localCandidateCache;
     std::unique_ptr<GlobalDistanceWorkspace> m_globalWorkspace;
 
 private:

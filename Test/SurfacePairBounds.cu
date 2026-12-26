@@ -912,13 +912,13 @@ static void globalQueryTest(std::vector<TestPatch> const& patches) {
     checkGlobalWitness(nonconvex, arch.data(), point.data());
     {
         // A loose OBB floor must leave the curved, nonconvex region available for refinement.
-        uint64_t key = (uint64_t(1) << 32) | 1;
-        gpu::Buffer<uint64_t> keys(1);
+        int root = 1;
+        gpu::Buffer<int> node(1);
         gpu::Buffer<float> lower2(4);
-        CHECK_CUDA(cudaMemcpy(keys.data(), &key, sizeof(key), cudaMemcpyHostToDevice));
+        node.copyFromHost(&root);
         CHECK_CUDA(cudaMemset(lower2.data(), 0, 4 * sizeof(float)));
         auto covered = options;
-        covered.candidates = LocalCandidateView{keys.data(), 1, lower2.data()};
+        covered.candidates = LocalCandidateView{node.data(), node.data(), 1, lower2.data()};
         auto coveredBowl = reuseQuery(bowlA.data(), bowlB.data(), covered);
         requireConverged(coveredBowl, 1);
         checkGlobalWitness(coveredBowl, bowlA.data(), bowlB.data());
@@ -997,7 +997,7 @@ static void globalQueryTest(std::vector<TestPatch> const& patches) {
             !fallback.localPruningInherited && fallback.initialPairCount > 0,
             "Missing frontier reused exclusions from an earlier query");
 
-        emptyOptions.candidates = LocalCandidateView{nullptr, 1, nullptr};
+        emptyOptions.candidates = LocalCandidateView{nullptr, nullptr, 1, nullptr};
         bool rejected = false;
         try {
             reuseQuery(source.data(), target.data(), emptyOptions);
@@ -1010,16 +1010,18 @@ static void globalQueryTest(std::vector<TestPatch> const& patches) {
     {
         // B has five triangles under four leaves. Only its first leaf has
         // two triangles, in slots 0 and 2. Deliberately permute leaf order.
-        constexpr uint64_t a = uint64_t(1) << 32;
-        std::array<uint64_t, 4> keys{{a | 7, a | 4, a | 6, a | 5}};
+        std::array<int, 4> nodesA{{1, 1, 1, 1}};
+        std::array<int, 4> nodesB{{7, 4, 6, 5}};
         std::array<float, 16> lower2{{144, -1, -1, -1, 100, -1, 1, -1, 64, -1, -1, -1, 16, -1, -1, -1}};
-        gpu::Buffer<uint64_t> deviceKeys(keys.size());
+        gpu::Buffer<int> deviceA(nodesA.size()), deviceB(nodesB.size());
         gpu::Buffer<float> deviceLower(lower2.size());
-        CHECK_CUDA(cudaMemcpy(deviceKeys.data(), keys.data(), sizeof(keys), cudaMemcpyHostToDevice));
+        deviceA.copyFromHost(nodesA.data());
+        deviceB.copyFromHost(nodesB.data());
         CHECK_CUDA(cudaMemcpy(deviceLower.data(), lower2.data(), sizeof(lower2), cudaMemcpyHostToDevice));
         auto inherited = options;
         inherited.initialGuess = {0, 0, 0, {0, 0}, {0, 0}};
-        inherited.candidates = LocalCandidateView{deviceKeys.data(), int(keys.size()), deviceLower.data()};
+        inherited.candidates =
+            LocalCandidateView{deviceA.data(), deviceB.data(), int(nodesA.size()), deviceLower.data()};
         inherited.queueCapacity = 1;
         gpu::Stream stream(gpu::Stream::Flags::NonBlocking);
         auto filtered = reuseQuery(source.data(), target.data(), inherited, stream.get());
@@ -1455,13 +1457,13 @@ static void modelRelativeToleranceTest(std::vector<TestPatch> const& patches) {
     Model above({affine({0, 0, 3}, {1, 0, 0}, {0, 1, 0})});
     AlignedBox roots[]{{{0, 0, 0}, {3, 4, 0}}, {{0, 0, 3}, {1, 1, 3}}};
     gpu::Buffer<AlignedBox> deviceRoots(2);
-    gpu::Buffer<uint64_t> key(1);
+    gpu::Buffer<int> node(1);
     gpu::Buffer<float> lower2(4);
-    uint64_t pairKey = (uint64_t(1) << 32) | 1;
+    int root = 1;
     float pairLower2[4] = {0, -1, -1, -1};
     gpu::Stream stream(gpu::Stream::Flags::NonBlocking);
     CHECK_CUDA(cudaMemcpyAsync(deviceRoots.data(), roots, sizeof(roots), cudaMemcpyHostToDevice, stream.get()));
-    CHECK_CUDA(cudaMemcpyAsync(key.data(), &pairKey, sizeof(pairKey), cudaMemcpyHostToDevice, stream.get()));
+    CHECK_CUDA(cudaMemcpyAsync(node.data(), &root, sizeof(root), cudaMemcpyHostToDevice, stream.get()));
     CHECK_CUDA(cudaMemcpyAsync(lower2.data(), &pairLower2, sizeof(pairLower2), cudaMemcpyHostToDevice, stream.get()));
     auto rooted = options;
     rooted.modelRootA = deviceRoots.data();
@@ -1470,7 +1472,7 @@ static void modelRelativeToleranceTest(std::vector<TestPatch> const& patches) {
     for (int mode = 0; mode < 3; ++mode) {
         rooted.initialGuess = mode == 2 ? SurfaceDistanceWitness{} : SurfaceDistanceWitness{0, 0, 0, {0, 0}, {0, 0}};
         if (mode != 0) {
-            rooted.candidates = LocalCandidateView{key.data(), 1, lower2.data()};
+            rooted.candidates = LocalCandidateView{node.data(), node.data(), 1, lower2.data()};
         }
         auto result = globalQuery(loose.data(), above.data(), rooted, stream.get());
         double expectedTolerance = 5 * double(rooted.relativeTolerance);

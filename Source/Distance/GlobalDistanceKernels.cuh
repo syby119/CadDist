@@ -266,9 +266,8 @@ static __global__ void localCandidatePairsKernel(
 
     // BVTT visits each leaf pair once. Keep frontier order so each OBB bound
     // remains paired with its patch even when a leaf holds only one triangle.
-    uint64_t key = local.leafPairKeys[i];
-    int2 ar = leafRange(int(key >> 32) - firstLeafA, firstLeafA, countA);
-    int2 br = leafRange(int(uint32_t(key)) - firstLeafB, firstLeafB, countB);
+    int2 ar = leafRange(local.nodeIndicesA[i] - firstLeafA, firstLeafA, countA);
+    int2 br = leafRange(local.nodeIndicesB[i] - firstLeafB, firstLeafB, countB);
     if (output.rawCount) {
         atomicAdd(
             reinterpret_cast<unsigned long long*>(output.rawCount),

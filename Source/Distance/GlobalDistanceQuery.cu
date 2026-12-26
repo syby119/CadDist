@@ -44,7 +44,8 @@ validateGlobalDistanceInput(ModelData const& modelA, ModelData const& modelB, Gl
 
     if (auto const& view = options.candidates) {
         if (view->leafPairCount < 0 || view->leafPairCount == std::numeric_limits<int>::max() ||
-            (view->leafPairCount > 0 && (!view->leafPairKeys || !view->patchLowerBoundsSquared))) {
+            (view->leafPairCount > 0 &&
+             (!view->nodeIndicesA || !view->nodeIndicesB || !view->patchLowerBoundsSquared))) {
             throw std::invalid_argument("Incomplete Mix candidate frontier");
         }
     }

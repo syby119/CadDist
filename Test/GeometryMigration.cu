@@ -199,10 +199,11 @@ static void checkTriangleUpload(DistanceQueryApp const& app, bool isA, std::vect
     }
 }
 
-static void
-query(DistanceQueryApp const& app, LocalDistanceResult& result, LocalCandidateCache* candidateCache = nullptr) {
-    LocalDistanceOptions options;
-    findLocalCandidates(app.gpuModelA(), app.gpuModelB(), result, options, candidateCache);
+static std::vector<float> downloadBounds(LocalCandidateView const& candidates) {
+    std::vector<float> bounds(size_t(candidates.leafPairCount) * 4);
+    checkCuda(cudaMemcpy(
+        bounds.data(), candidates.patchLowerBoundsSquared, bounds.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    return bounds;
 }
 
 static void checkPointPair(Scalar distanceSquared, Scalar3 pointA, Scalar3 pointB) {
@@ -224,14 +225,6 @@ static void checkWorkspaceReuse() {
     writePlane("workspace-a.ibrep2", 0, false, 0, 0, 17);
     writePlane("workspace-b.ibrep2", 3, false, 0.3, 0, 19);
     DistanceQueryApp app("workspace-a.ibrep2", "workspace-b.ibrep2");
-    LocalDistanceResult seedOnly{};
-    query(app, seedOnly);
-    findLocalCandidates(app.gpuModelA(), app.gpuModelB(), seedOnly, {}, nullptr, nullptr, false);
-    require(
-        seedOnly.witness.triangleA >= 0 && seedOnly.witness.triangleB >= 0 &&
-            std::isfinite(seedOnly.witness.distance2) && std::isfinite(seedOnly.gpuTimeMs) &&
-            std::isinf(seedOnly.distanceSquared) && std::isnan(seedOnly.pointA.x) && std::isnan(seedOnly.pointB.x),
-        "Parameter-only Local handoff lost its seed or retained stale Cartesian output");
     for (int repeat = 0; repeat < 3; ++repeat) {
         for (int capacity : {1, 4, 4096}) {
             MixOptions options;
@@ -293,54 +286,20 @@ static void checkLocalBlockReduction() {
     writePlane("local-block-a.ibrep2", 0, false, 0, 0, 17);
     writePlane("local-block-b.ibrep2", 3, false, 0, 0, 19);
     DistanceQueryApp app("local-block-a.ibrep2", "local-block-b.ibrep2");
-    LocalDistanceOptions seedOptions;
-    seedOptions.seedTriangleA = 3;
-    seedOptions.seedTriangleB = 5;
-    LocalDistanceResult seedResult{};
-    findLocalCandidates(app.gpuModelA(), app.gpuModelB(), seedResult, seedOptions);
-    near(seedResult.distanceSquared, 9);
+    auto mixed = app.runMix();
+    near(mixed.distanceSquared, 9);
     require(
-        seedResult.witness.triangleA >= 0 && seedResult.witness.triangleB >= 0,
-        "Configured Local seed lost its witness");
-    seedOptions.seedTriangleA = app.gpuModelA().triangleCount;
-    bool invalidSeed = false;
-    try {
-        findLocalCandidates(app.gpuModelA(), app.gpuModelB(), seedResult, seedOptions);
-    }
-    catch (std::invalid_argument const&) {
-        invalidSeed = true;
-    }
-    require(invalidSeed, "Out-of-range Local seed was not rejected");
-    LocalDistanceResult result{};
-    LocalCandidateCache candidateCache;
-    query(app, result, &candidateCache);
-    near(result.distanceSquared, 9);
+        mixed.status == DistanceStatus::Converged && mixed.localInputPairCount == 17 * 19,
+        "Frontier lost real pairs or counted padding lanes");
+
+    // Start with a tiny allocation so both ping-pong frontiers must grow.
+    LocalDistanceWorkspace workspace;
+    workspace.reserve(1);
+    auto const local = workspace.findCandidates(app.gpuModelA(), app.gpuModelB());
     require(
-        result.narrowPhaseSolvedCount == 17 * 19 && result.narrowPhasePrunedCount == 0,
-        "Narrow-phase block reduction lost real pairs or counted padding lanes");
-    auto const beforeMove = candidateCache.view();
-    LocalCandidateCache movedCache(std::move(candidateCache));
-    require(
-        !candidateCache.view().leafPairKeys && candidateCache.view().leafPairCount == 0 &&
-            candidateCache.view().shortlistCount == 0,
-        "Moved-from Local cache exposed stale candidate counts");
-    candidateCache.reserve(1, 4);
-    require(
-        candidateCache.view().leafPairCount == 0 && candidateCache.view().shortlistCount == 0,
-        "Reserving a moved-from Local cache restored stale counts");
-    candidateCache = std::move(movedCache);
-    auto const candidates = candidateCache.view();
-    require(
-        candidates.leafPairKeys == beforeMove.leafPairKeys &&
-            candidates.patchLowerBoundsSquared == beforeMove.patchLowerBoundsSquared &&
-            candidates.shortlistPairs == beforeMove.shortlistPairs &&
-            candidates.leafPairCount == beforeMove.leafPairCount &&
-            candidates.shortlistCount == beforeMove.shortlistCount && !movedCache.view().leafPairKeys &&
-            movedCache.view().leafPairCount == 0 && movedCache.view().shortlistCount == 0,
-        "Moving Local cache ownership lost candidate data or exposed a stale source view");
-    std::vector<float> cached(size_t(candidates.leafPairCount) * 4);
-    checkCuda(cudaMemcpy(
-        cached.data(), candidates.patchLowerBoundsSquared, cached.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        local.coverage.nodeIndicesA && local.coverage.nodeIndicesB && local.coverage.leafPairCount == 16 * 16,
+        "BVTT did not preserve both final leaf arrays");
+    auto cached = downloadBounds(local.coverage);
     int realSlots = 0;
     for (float lower2 : cached) {
         if (lower2 < 0) {
@@ -355,68 +314,39 @@ static void checkLocalBlockReduction() {
 
     // All candidates may be skipped. Deliberately change the UVs without
     // changing saved vertices: the returned distance must describe the actual
-    // surface points, not the old vertex threshold. Counters must reset too.
+    // surface points. Degenerate triangles still belong to the frontier.
     auto degenerateModel = app.gpuModelA();
     std::vector<Scalar2> degenerate(3 * degenerateModel.triangleCount, Scalar2{2, -1});
     gpu::Buffer<Scalar2> degenerateUvs(degenerate.size());
     degenerateUvs.copyFromHost(degenerate.data());
     // Override only the copied descriptor; the application retains its original UVs.
     degenerateModel.uvs = degenerateUvs.data();
-    findLocalCandidates(degenerateModel, app.gpuModelB(), result, {}, &candidateCache);
+    auto skipped = workspace.findCandidates(degenerateModel, app.gpuModelB());
+    auto skippedBounds = downloadBounds(skipped.coverage);
+    require(
+        std::count_if(skippedBounds.begin(), skippedBounds.end(), [](float x) { return x >= 0; }) == 17 * 19,
+        "Degenerate UVs caused candidates to disappear before refinement");
+    GlobalDistanceOptions options;
+    options.candidates = skipped.coverage;
+    options.initialGuess = skipped.initialGuess;
+    auto result = refineDistanceBounds(degenerateModel, app.gpuModelB(), options);
     checkPointPair(result.distanceSquared, result.pointA, result.pointB);
     require(
-        result.pointA.x == 0 && result.pointA.y == 0 && result.pointA.z == 0 && result.pointB.z == 3 &&
-            result.distanceSquared >= 9 && result.distanceSquared <= 17,
+        result.initialGuessAccepted && result.localInputPairCount == 17 * 19 && result.pointA.x == 0 &&
+            result.pointA.y == 0 && result.pointA.z == 0 && result.pointB.z == 3 && result.distanceSquared >= 9 &&
+            result.distanceSquared <= 17,
         "Skipped candidates lost the evaluated seed/vertex proposal");
-    require(
-        result.narrowPhaseSolvedCount == 0 && result.narrowPhasePrunedCount == 0,
-        "Rejected UV triangles changed the incumbent or retained stale counters");
-    auto const degenerateCandidates = candidateCache.view();
-    std::vector<int2> unsolved(degenerateCandidates.shortlistCount);
-    checkCuda(cudaMemcpy(
-        unsolved.data(), degenerateCandidates.shortlistPairs, unsolved.size() * sizeof(int2), cudaMemcpyDeviceToHost));
-    require(
-        !unsolved.empty() &&
-            std::any_of(unsolved.begin(), unsolved.end(), [](int2 pair) { return pair.x >= 0 && pair.y >= 0; }),
-        "Local shortlist lost narrow-phase inputs that never reached FW");
 
     // Overlapping, laterally shifted planes have distance 3 in their interiors,
     // while every saved vertex pair has a larger distance. This requires an
     // actual decrease of the shared incumbent, rather than just retaining it.
     writePlane("local-block-interior.ibrep2", 3, false, 0.3, 0, 19);
     DistanceQueryApp interior("local-block-a.ibrep2", "local-block-interior.ibrep2");
-    auto const interiorA = interior.gpuModelA();
-    auto const interiorB = interior.gpuModelB();
-    query(interior, result, &candidateCache);
-    require(
-        std::abs(result.distanceSquared - 9) < 1e-4 && result.distanceSquared < 9.08,
-        "Narrow-phase blocks failed to improve the vertex incumbent");
-    require(
-        result.witness.triangleA >= 0 && result.witness.triangleB >= 0 && result.witness.distance2 < 9.08,
-        "Local did not retain the improving point pair for Global initialization");
-    auto const interiorCandidates = candidateCache.view();
-    require(
-        interiorCandidates.shortlistCount > 1 && interiorCandidates.shortlistPairs,
-        "Local did not retain per-block narrow-phase seed pairs");
-    std::vector<int2> shortlist(interiorCandidates.shortlistCount);
-    checkCuda(cudaMemcpy(
-        shortlist.data(), interiorCandidates.shortlistPairs, shortlist.size() * sizeof(int2), cudaMemcpyDeviceToHost));
-    for (auto pair : shortlist) {
-        require(
-            (pair.x == -1 && pair.y == -1) ||
-                (pair.x >= 0 && pair.x < interiorA.triangleCount && pair.y >= 0 && pair.y < interiorB.triangleCount),
-            "Local shortlist retained padding slots or invalid triangle indices");
-    }
-    GlobalDistanceOptions mixedOptions;
-    // A deliberately false scalar must be ignored; only the coordinates seed Global.
-    mixedOptions.initialGuess = {
-        0, result.witness.triangleA, result.witness.triangleB, result.witness.baryA, result.witness.baryB
-    };
-    auto seeded = refineDistanceBounds(interiorA, interiorB, mixedOptions);
+    auto seeded = interior.runMix();
     require(
         seeded.initialGuessAccepted && seeded.initialGuessDistance >= 3 && seeded.initialGuessDistance < 3.001 &&
-            seeded.initialUpperBound == seeded.initialGuessDistance,
-        "Global did not verify Local's interior witness with surface evaluation");
+            seeded.initialUpperBound == seeded.initialGuessDistance && std::abs(seeded.distanceSquared - 9) < 1e-4,
+        "Narrow-phase blocks did not improve the vertex incumbent before refinement");
 
 #if CADDIST_USE_DOUBLE
     // A sub-float-ULP improvement must remain double throughout the atomic
@@ -424,9 +354,10 @@ static void checkLocalBlockReduction() {
     double z = 3 - 1e-8;
     writePlane("local-block-double.ibrep2", z, false, 0, 0, 19);
     DistanceQueryApp precise("local-block-a.ibrep2", "local-block-double.ibrep2");
-    query(precise, result);
+    result = precise.runMix();
     require(
-        std::abs(result.distanceSquared - z * z) < 1e-12 && result.distanceSquared < 9,
+        result.initialGuessAccepted && std::abs(result.initialGuessDistance - z) < 1e-12 &&
+            std::abs(result.distanceSquared - z * z) < 1e-12 && result.distanceSquared < 9,
         "Narrow-phase incumbent lost double precision");
 #endif
 }
@@ -459,22 +390,17 @@ static void checkLocalObbPruning() {
     DistanceQueryApp app("local-obb-a.ibrep2", "local-obb-b.ibrep2");
     auto const modelA = app.gpuModelA();
     auto const modelB = app.gpuModelB();
-    LocalDistanceResult coarse{}, fine{};
-    // Use the same BVH with OBB pointers omitted to exercise the leaf fallback.
-    auto coarseModelA = modelA;
-    auto coarseModelB = modelB;
-    coarseModelA.bvs = nullptr;
-    coarseModelB.bvs = nullptr;
-    findLocalCandidates(coarseModelA, coarseModelB, coarse);
-    query(app, fine);
-    near(coarse.distanceSquared, 9);
-    near(fine.distanceSquared, 9);
+    LocalDistanceWorkspace workspace;
+    auto local = workspace.findCandidates(modelA, modelB);
+    auto bounds = downloadBounds(local.coverage);
+    auto nearPairs = std::count_if(bounds.begin(), bounds.end(), [](float x) { return x >= 0 && x <= 9; });
+    auto farPairs = std::count_if(bounds.begin(), bounds.end(), [](float x) { return x > 9; });
     require(
-        coarse.narrowPhaseSolvedCount >= 5 && fine.narrowPhaseSolvedCount == 1 && fine.narrowPhasePrunedCount >= 4,
-        "Per-triangle OBB distances did not prune pairs hidden by merged leaf boxes");
+        nearPairs == 1 && farPairs >= 4,
+        "Per-triangle OBB distances did not separate pairs hidden by merged leaf boxes");
     require(
-        fine.witness.triangleA == 2 && fine.witness.triangleB == 2 && fine.witness.distance2 == 9,
-        "Local lost the best broad-phase vertex witness after BVH reordering");
+        local.initialGuess.triangleA == 2 && local.initialGuess.triangleB == 2,
+        "Candidate generation lost the best vertex pair after BVH reordering");
     auto mixed = app.runMix();
     AlignedBox rootA, rootB;
     checkCuda(cudaMemcpy(&rootA, modelA.bvh + 1, sizeof(rootA), cudaMemcpyDeviceToHost));
@@ -493,8 +419,7 @@ static void checkLocalObbPruning() {
     require(
         mixed.initialGuessAccepted && mixed.initialGuessDistance == 3 && mixed.closest.distance == 3 &&
             mixed.localTimeMs >= 0 && mixed.queueCapacity == 262144 && mixed.totalTimeMs >= mixed.globalTimeMs &&
-            mixed.localInputPairCount > 0 &&
-            mixed.reusedLocalPairCount + mixed.recoveredPairCount == mixed.initialPairCount &&
+            mixed.localInputPairCount > 0 && mixed.reusedLocalPairCount == mixed.initialPairCount &&
             mixed.localPruningInherited &&
             mixed.inheritedExcludedPairCount + mixed.initialPairCount ==
                 uint64_t(modelA.triangleCount) * modelB.triangleCount,
@@ -712,13 +637,11 @@ int main(int argc, char** argv) {
         auto faces = loadBrepModel("plane-b.ibrep2");
         near(faces.at(0).bvs.at(0).center.z, 3);
         near(faces.at(0).bvs.at(0).axes[1].y, 1);
-        LocalDistanceResult result{};
         {
             DistanceQueryApp app("plane-a.ibrep2", "plane-b.ibrep2");
             checkTriangleUpload(app, true, loadBrepModel("plane-a.ibrep2"));
             checkTriangleUpload(app, false, faces);
-            query(app, result);
-            near(result.distanceSquared, 9);
+            near(app.runMix().distanceSquared, 9);
         }
         // Geometry parsing preserves missing OBBs; the application must reject them.
         std::ifstream input("plane-a.ibrep2");
@@ -752,10 +675,10 @@ int main(int argc, char** argv) {
         // exercising FW refinement rather than only evaluating a stationary point.
         writePlane("plane-offset.ibrep2", 3, false, 3);
         DistanceQueryApp offsetApp("plane-a.ibrep2", "plane-offset.ibrep2");
-        LocalDistanceResult offsetResult{};
-        query(offsetApp, offsetResult);
+        auto offsetResult = offsetApp.runMix();
         require(
-            std::isfinite(offsetResult.distanceSquared) && std::abs(offsetResult.distanceSquared - 10) < 1e-4,
+            offsetResult.initialGuessAccepted && std::abs(offsetResult.initialGuessDistance - std::sqrt(10.0)) < 1e-4 &&
+                std::abs(offsetResult.distanceSquared - 10) < 1e-4,
             "Boundary minimum from local FW refinement is incorrect");
 
         // Combine faces of different sizes, then make the larger model trigger the A/B swap.
@@ -777,22 +700,19 @@ int main(int argc, char** argv) {
                 "Model swap did not occur");
             checkTriangleUpload(swappedApp, true, loadBrepModel("plane-a.ibrep2"));
             checkTriangleUpload(swappedApp, false, loadBrepModel("plane-multiface.ibrep2"));
-            query(swappedApp, result);
-            near(result.distanceSquared, 9);
+            near(swappedApp.runMix().distanceSquared, 9);
         }
         // One root/leaf and odd triangle counts exercise exact allocations and automatic destruction.
         writePlane("plane-single.ibrep2", 0, false, 0, 0, 1);
         writePlane("plane-odd.ibrep2", 3, false, 0, 1, 3);
         {
             DistanceQueryApp app("plane-single.ibrep2", "plane-single.ibrep2");
-            query(app, result);
-            near(result.distanceSquared, 0);
+            near(app.runMix().distanceSquared, 0);
         }
         {
             DistanceQueryApp app("plane-single.ibrep2", "plane-odd.ibrep2");
             checkTriangleUpload(app, false, loadBrepModel("plane-odd.ibrep2"));
-            query(app, result);
-            near(result.distanceSquared, 9);
+            near(app.runMix().distanceSquared, 9);
         }
         // A constructor failing after allocating the first model must clean up partial allocations.
         bool failed = false;
@@ -805,8 +725,7 @@ int main(int argc, char** argv) {
         require(failed, "Construction with a missing model did not fail");
         {
             DistanceQueryApp app("plane-odd.ibrep2", "plane-single.ibrep2");
-            query(app, result);
-            near(result.distanceSquared, 9);
+            near(app.runMix().distanceSquared, 9);
             // Exercise destruction during stack unwinding after successful construction.
             struct Unwind {};
             try {
@@ -815,11 +734,10 @@ int main(int argc, char** argv) {
             }
             catch (Unwind const&) {
             }
-            query(app, result);
-            near(result.distanceSquared, 9);
+            near(app.runMix().distanceSquared, 9);
         }
         // The other live instance must survive all allocations, queries and cleanup above.
-        query(offsetApp, offsetResult);
+        offsetResult = offsetApp.runMix();
         require(
             std::isfinite(offsetResult.distanceSquared) && std::abs(offsetResult.distanceSquared - 10) < 1e-4,
             "Independent query data was invalidated by another instance");

@@ -1,7 +1,6 @@
 #pragma once
 
-// Private device implementation for Local: feasible witnesses, BVH traversal,
-// per-patch rejection and FW refinement. Kernels retain file-local linkage.
+// Candidate generation for Mix. These scores drive pruning and initial guesses.
 #include "LocalDistanceQuery.cuh"
 #include "ModelBvh.cuh"
 #include <cub/block/block_reduce.cuh>
@@ -14,24 +13,6 @@
 
 static constexpr int localDistanceBlockSize = 128;
 static constexpr int localFwIterationLimit = 100;
-
-// cub::Min was removed in CCCL 3; keep the broad-phase reduction compatible
-// with both bundled CUDA CUB and the newer queue API's CUB headers.
-struct MinimumFloat {
-    __device__ float operator()(float a, float b) const {
-        return a < b ? a : b;
-    }
-};
-
-static __device__ float atomicMinDistanceSquared(float* address, float val) {
-    int* address_as_i = (int*)address;
-    int old = *address_as_i, assumed;
-    do {
-        assumed = old;
-        old = ::atomicCAS(address_as_i, assumed, __float_as_int(::fminf(val, __int_as_float(assumed))));
-    } while (assumed != old);
-    return __int_as_float(old);
-}
 
 static __device__ Scalar
 evaluateLocalDistanceSquared(NurbsSurface const* srfa, Scalar2 a, NurbsSurface const* srfb, Scalar2 b) {
@@ -166,21 +147,24 @@ struct MinimumLocalWitness {
 };
 
 static __device__ void reduceLocalWitness(LocalDistanceWitness candidate, LocalDistanceWitnessState* state) {
-    if (!state) {
-        return; // Uniform for the whole block.
-    }
     using Reduce = cub::BlockReduce<LocalDistanceWitness, localDistanceBlockSize>;
     __shared__ typename Reduce::TempStorage storage;
     auto best = Reduce(storage).Reduce(candidate, MinimumLocalWitness{});
     if (threadIdx.x != 0 || !isfinite(best.distance2) || best.triangleA < 0) {
         return;
     }
+    // The same block minimum tightens the pruning threshold and proposes
+    // coordinates. Only the coordinate update needs a lock.
+    cuda::atomic_ref<Scalar, cuda::thread_scope_device> upper(state->upper2);
+    Scalar previous = upper.load(cuda::memory_order_relaxed);
+    while (best.distance2 < previous &&
+           !upper.compare_exchange_weak(previous, best.distance2, cuda::memory_order_relaxed)) {
+    }
+
     cuda::atomic_ref<Scalar, cuda::thread_scope_device> distance(state->best.distance2);
     if (best.distance2 >= distance.load(cuda::memory_order_relaxed)) {
         return;
     }
-    // Only one thread per block enters; the associated coordinates are updated
-    // under the same lock, independently of Local's optimistic pruning threshold.
     cuda::atomic_ref<int, cuda::thread_scope_device> lock(state->lock);
     int expected = 0;
     while (!lock.compare_exchange_weak(expected, 1, cuda::memory_order_acquire)) {
@@ -235,438 +219,160 @@ static __device__ bool validLocalUv(NurbsSurface const* surface, Scalar2 uv) {
            uv.y <= surface->vKnots[surface->vCtrlptCnt];
 }
 
-static __global__ void initLocalWitness(
-    int a,
-    int b,
-    Scalar2 const* uvsA,
-    Scalar2 const* uvsB,
-    int const* surfacesA,
-    int const* surfacesB,
-    NurbsSurface* const* nurbsA,
-    NurbsSurface* const* nurbsB,
-    LocalDistanceWitnessState* state) {
+static __global__ void
+initializeBvttRootKernel(ModelData modelA, ModelData modelB, Bvtt root, LocalDistanceWitnessState* state) {
+    root.nodeIndicesA[0] = 1;
+    root.nodeIndicesB[0] = 1;
+    root.lowerDistanceSquared[0] = ggm::getAlignedBoxAlignedBoxDistance2(modelA.bvh[1], modelB.bvh[1]);
+
     *state = LocalDistanceWitnessState{};
-    state->best.triangleA = a;
-    state->best.triangleB = b;
-    if (!validLocalUv(nurbsA[surfacesA[a]], uvsA[3 * a]) || !validLocalUv(nurbsB[surfacesB[b]], uvsB[3 * b])) {
-        return;
-    }
-    Scalar value = evaluateLocalDistanceSquared(nurbsA[surfacesA[a]], uvsA[3 * a], nurbsB[surfacesB[b]], uvsB[3 * b]);
-    if (isfinite(value) && value >= 0) {
-        state->best.distance2 = value;
+    state->upper2 = ggm::norm2(ggm::minus(modelA.vertices[0], modelB.vertices[0]));
+    auto const* a = modelA.surfaces[modelA.triangleToSurface[0]];
+    auto const* b = modelB.surfaces[modelB.triangleToSurface[0]];
+    if (validLocalUv(a, modelA.uvs[0]) && validLocalUv(b, modelB.uvs[0])) {
+        Scalar value = evaluateLocalDistanceSquared(a, modelA.uvs[0], b, modelB.uvs[0]);
+        if (isfinite(value) && value >= 0) {
+            state->best = {value, 0, 0};
+        }
     }
 }
 
-static __global__ void initializeBvttRootKernel(
-    AlignedBox const* bvhA,
-    AlignedBox const* bvhB,
-    float3 const* vtxsA,
-    float3 const* vtxsB,
-    Bvtt buffer,
-    int id1,
-    int id2,
-    float* minDist2) {
-    float newMin = ggm::getAlignedBoxAlignedBoxDistance2(bvhA[1], bvhB[1]);
-    minDist2[0] = ggm::norm2(ggm::minus(vtxsA[id1 * 3], vtxsB[id2 * 3]));
-    buffer.nodeIndicesA[0] = 1;
-    buffer.nodeIndicesB[0] = 1;
-    buffer.lowerDistanceSquared[0] = newMin;
-}
-
-static __global__ void traverseBvttTwoTreesKernel(
-    AlignedBox const* bvhA,
-    AlignedBox const* bvhB,
-    float3 const* vtxsA,
-    float3 const* vtxsB,
-    int numTriA,
-    int numTriB,
-    int deepNow,
-    int deep,
-    Bvtt inputFrontier,
+static __global__ void traverseBvttKernel(
+    ModelData modelA,
+    ModelData modelB,
+    int depth,
+    int levelsA,
+    int levelsB,
+    Bvtt input,
     int inputCount,
-    Bvtt outputFrontier,
+    Bvtt output,
     int* outputCount,
-    float* minDist2,
-    LocalDistanceWitnessState* witnessState) {
-    using BlockReduce = cub::BlockReduce<float, localDistanceBlockSize>;
-    using BlockScan = cub::BlockScan<int, localDistanceBlockSize>;
-
-    __shared__ int start;
-    __shared__ BlockReduce::TempStorage reduce_temp_storage;
-    __shared__ BlockScan::TempStorage scan_temp_storage;
-
-    int const groupLen = (1 << (deep << 1));
-    int const tid = threadIdx.x + blockDim.x * blockIdx.x;
-    int const gid = tid / groupLen;
-    int const grank = tid % groupLen;
-
-    int a, b;
-    float min;
-    int cnt = 0;
-
-    int newA, newB;
-    float myMinDist2 = *minDist2;
-    float newMin, newMax = myMinDist2;
-    LocalDistanceWitness witnessCandidate;
-    if (tid < groupLen * inputCount) {
-        a = inputFrontier.nodeIndicesA[gid];
-        b = inputFrontier.nodeIndicesB[gid];
-        min = inputFrontier.lowerDistanceSquared[gid];
-    }
-
-    if (tid >= groupLen * inputCount || min > myMinDist2) {
-        // do nothing
-    }
-    else {
-        int sonsA = (a << deep);
-        int sonsB = (b << deep);
-        newA = (grank >> deep) + sonsA;
-        newB = (grank % (1 << deep)) + sonsB;
-        newMin = ggm::getAlignedBoxAlignedBoxDistance2(bvhA[newA], bvhB[newB]);
-
-        int startA, endA, startB, endB;
-        getBvhLeafTriangleRange(newA - (1 << (deepNow + deep - 1)), deepNow + deep, numTriA, startA, endA);
-        getBvhLeafTriangleRange(newB - (1 << (deepNow + deep - 1)), deepNow + deep, numTriB, startB, endB);
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                float value = ggm::norm2(ggm::minus(vtxsA[startA * 3 + i], vtxsB[startB * 3 + j]));
-                newMax = fmin(newMax, value);
-                if (witnessState) {
-                    considerLocalVertices(value, startA, startB, i, j, witnessCandidate);
-                }
-            }
-        }
-
-        if (newMin <= myMinDist2) {
-            cnt = 1;
-        }
-    }
-
-    float aggregate = BlockReduce(reduce_temp_storage).Reduce(newMax, MinimumFloat{});
-    reduceLocalWitness(witnessCandidate, witnessState);
-
-    int offset;
-    BlockScan(scan_temp_storage).InclusiveSum(cnt, offset);
-
-    if (threadIdx.x == (localDistanceBlockSize - 1)) {
-        start = atomicAdd(outputCount, offset);
-    }
-    __syncthreads();
-
-    if (cnt != 0) {
-        int bias = start + offset - 1;
-        outputFrontier.nodeIndicesA[bias] = newA;
-        outputFrontier.nodeIndicesB[bias] = newB;
-        outputFrontier.lowerDistanceSquared[bias] = newMin;
-    }
-
-    if (threadIdx.x == 0) {
-        atomicMinDistanceSquared(minDist2, aggregate);
-    }
-}
-
-static __global__ void traverseBvttOneTreeKernel(
-    AlignedBox const* bvhA,
-    AlignedBox const* bvhB,
-    float3 const* vtxsA,
-    float3 const* vtxsB,
-    int numTriA,
-    int numTriB,
-    int depthA,
-    int deepNow,
-    int deep,
-    Bvtt inputFrontier,
-    int inputCount,
-    Bvtt outputFrontier,
-    int* outputCount,
-    float* minDist2,
-    LocalDistanceWitnessState* witnessState) {
-    using BlockReduce = cub::BlockReduce<float, localDistanceBlockSize>;
-    using BlockScan = cub::BlockScan<int, localDistanceBlockSize>;
-
-    __shared__ int start;
-    __shared__ BlockReduce::TempStorage reduce_temp_storage;
-    __shared__ BlockScan::TempStorage scan_temp_storage;
-
-    int const groupLen = (1 << deep);
-    int const tid = threadIdx.x + blockDim.x * blockIdx.x;
-    int const gid = tid / groupLen;
-    int const grank = tid % groupLen;
-
-    int a, b;
-    float min;
-    int cnt = 0;
-
-    int newA, newB;
-    float myMinDist2 = *minDist2;
-    float newMin, newMax = myMinDist2;
-    LocalDistanceWitness witnessCandidate;
-    if (tid < groupLen * inputCount) {
-        a = inputFrontier.nodeIndicesA[gid];
-        b = inputFrontier.nodeIndicesB[gid];
-        min = inputFrontier.lowerDistanceSquared[gid];
-    }
-
-    if (tid >= groupLen * inputCount || min > myMinDist2) {
-        // do nothing
-    }
-    else {
-        int sonsB = (b << deep);
-        newA = a;
-        newB = grank + sonsB;
-        newMin = ggm::getAlignedBoxAlignedBoxDistance2(bvhA[newA], bvhB[newB]);
-
-        int startA, endA, startB, endB;
-        getBvhLeafTriangleRange(newA - (1 << (depthA - 1)), depthA, numTriA, startA, endA);
-        getBvhLeafTriangleRange(newB - (1 << (deepNow + deep - 1)), deepNow + deep, numTriB, startB, endB);
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                float value = ggm::norm2(ggm::minus(vtxsA[startA * 3 + i], vtxsB[startB * 3 + j]));
-                newMax = fmin(newMax, value);
-                if (witnessState) {
-                    considerLocalVertices(value, startA, startB, i, j, witnessCandidate);
-                }
-            }
-        }
-
-        if (newMin <= myMinDist2) {
-            cnt = 1;
-        }
-    }
-
-    float aggregate = BlockReduce(reduce_temp_storage).Reduce(newMax, MinimumFloat{});
-    reduceLocalWitness(witnessCandidate, witnessState);
-
-    int offset;
-    BlockScan(scan_temp_storage).InclusiveSum(cnt, offset);
-
-    if (threadIdx.x == (localDistanceBlockSize - 1)) {
-        start = atomicAdd(outputCount, offset);
-    }
-    __syncthreads();
-
-    if (cnt != 0) {
-        int bias = start + offset - 1;
-        outputFrontier.nodeIndicesA[bias] = newA;
-        outputFrontier.nodeIndicesB[bias] = newB;
-        outputFrontier.lowerDistanceSquared[bias] = newMin;
-    }
-
-    if (threadIdx.x == 0) {
-        atomicMinDistanceSquared(minDist2, aggregate);
-    }
-}
-
-// Keep the narrow-phase incumbent in Scalar precision even though the legacy
-// broad-phase boxes and threshold use float. All concurrent accesses to min2
-// use device-scope atomics; the other fields are only block-aggregated counters.
-static __global__ void initLocalNarrowPhase(float const* broadMin2, LocalDistanceRefinementState* state) {
-    *state = {Scalar(*broadMin2), 0, 0};
-}
-
-struct LocalNarrowPhaseContribution {
-    Scalar min2 = std::numeric_limits<Scalar>::infinity();
-    int solvedCount = 0;
-    int prunedCount = 0;
-    float seedLower2 = std::numeric_limits<float>::infinity();
-    int2 seedPair{-1, -1};
-};
-
-struct ReduceLocalNarrowPhase {
-    __device__ LocalNarrowPhaseContribution
-    operator()(LocalNarrowPhaseContribution a, LocalNarrowPhaseContribution b) const {
-        auto seed = a.seedLower2 <= b.seedLower2 ? a : b;
-        return {
-            fmin(a.min2, b.min2),
-            a.solvedCount + b.solvedCount,
-            a.prunedCount + b.prunedCount,
-            seed.seedLower2,
-            seed.seedPair
-        };
-    }
-};
-
-static __device__ LocalNarrowPhaseContribution solveLocalCandidate(
-    int tid,
-    Bvtt leafPairs,
-    int leafPairCount,
-    BV const* bvsA,
-    BV const* bvsB,
-    AlignedBox const* bvhA,
-    AlignedBox const* bvhB,
-    int depthA,
-    int depthB,
-    int numTriA,
-    int numTriB,
-    int const* triangleToSurfaceA,
-    int const* triangleToSurfaceB,
-    NurbsSurface* const* nurbsA,
-    NurbsSurface* const* nurbsB,
-    Scalar2 const* uvsA,
-    Scalar2 const* uvsB,
-    Scalar upper2,
-    LocalDistanceWitness* witness) {
-    LocalNarrowPhaseContribution result;
+    LocalDistanceWitnessState* state) {
+    // Each parent owns a consecutive range of lanes. Low bits enumerate B
+    // descendants, then A descendants. Zero levels keep a leaf unchanged.
+    int tid = threadIdx.x + blockDim.x * blockIdx.x;
+    int group = tid >> (levelsA + levelsB);
+    int rankA = (tid >> levelsB) & ((1 << levelsA) - 1);
+    int rankB = tid & ((1 << levelsB) - 1);
+    cuda::atomic_ref<Scalar, cuda::thread_scope_device> upper(state->upper2);
+    Scalar upper2 = upper.load(cuda::memory_order_relaxed);
+    LocalDistanceWitness candidate;
+    int nodeA = 0, nodeB = 0;
     float lower2 = 0;
-    if (tid >= leafPairCount * 4) {
-        return result;
+    int keep = 0;
+    if (group < inputCount && input.lowerDistanceSquared[group] <= upper2) {
+        nodeA = (input.nodeIndicesA[group] << levelsA) + rankA;
+        nodeB = (input.nodeIndicesB[group] << levelsB) + rankB;
+        lower2 = ggm::getAlignedBoxAlignedBoxDistance2(modelA.bvh[nodeA], modelB.bvh[nodeB]);
+        keep = lower2 <= upper2;
+
+        // Sample the first triangle of each subtree for a cheaper incumbent.
+        int depthA = min(depth, modelA.bvhDepth);
+        int startA, endA, startB, endB;
+        getBvhLeafTriangleRange(nodeA - (1 << (depthA - 1)), depthA, modelA.triangleCount, startA, endA);
+        getBvhLeafTriangleRange(nodeB - (1 << (depth - 1)), depth, modelB.triangleCount, startB, endB);
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                float value = ggm::norm2(ggm::minus(modelA.vertices[startA * 3 + i], modelB.vertices[startB * 3 + j]));
+                considerLocalVertices(value, startA, startB, i, j, candidate);
+            }
+        }
     }
 
-    int a = leafPairs.nodeIndicesA[tid / 4];
-    int b = leafPairs.nodeIndicesB[tid / 4];
+    // All lanes participate, including the inactive tail of the last block.
+    reduceLocalWitness(candidate, state);
+    using Scan = cub::BlockScan<int, localDistanceBlockSize>;
+    __shared__ Scan::TempStorage storage;
+    __shared__ int start;
+    int offset;
+    Scan(storage).InclusiveSum(keep, offset);
+    if (threadIdx.x == localDistanceBlockSize - 1) {
+        start = atomicAdd(outputCount, offset);
+    }
+    __syncthreads();
+    if (keep) {
+        int index = start + offset - 1;
+        output.nodeIndicesA[index] = nodeA;
+        output.nodeIndicesB[index] = nodeB;
+        output.lowerDistanceSquared[index] = lower2;
+    }
+}
 
-    int2 aLeaf, bLeaf;
-    getBvhLeafTriangleRange(a - (1 << (depthA - 1)), depthA, numTriA, aLeaf.x, aLeaf.y);
-    getBvhLeafTriangleRange(b - (1 << (depthB - 1)), depthB, numTriB, bLeaf.x, bLeaf.y);
-
-    int as = tid & 1;
-    int bs = (tid & 2) >> 1;
-
-    if (aLeaf.x + as >= aLeaf.y || bLeaf.x + bs >= bLeaf.y) {
-        return result;
+static __device__ LocalDistanceWitness solveLocalCandidate(
+    int slot,
+    Bvtt leaves,
+    ModelData const& modelA,
+    ModelData const& modelB,
+    Scalar upper2,
+    float* bounds) {
+    int pair = slot / 4;
+    int2 ar, br;
+    getBvhLeafTriangleRange(
+        leaves.nodeIndicesA[pair] - (1 << (modelA.bvhDepth - 1)), modelA.bvhDepth, modelA.triangleCount, ar.x, ar.y);
+    getBvhLeafTriangleRange(
+        leaves.nodeIndicesB[pair] - (1 << (modelB.bvhDepth - 1)), modelB.bvhDepth, modelB.triangleCount, br.x, br.y);
+    int a = ar.x + (slot & 1);
+    int b = br.x + ((slot >> 1) & 1);
+    if (a >= ar.y || b >= br.y) {
+        bounds[slot] = -1;
+        return {};
     }
 
-    if (!bvsA || !bvsB) {
-        lower2 = ggm::getAlignedBoxAlignedBoxDistance2(bvhA[a], bvhB[b]);
-    }
-
-    a = aLeaf.x + as;
-    b = bLeaf.x + bs;
-
-    if (bvsA && bvsB) {
-        // The default GGM query computes the full squared OBB distance. Keeping
-        // its default infinite threshold preserves the strict comparison below.
-        lower2 = fmaxf(lower2, ggm::getOrientedBoxOrientedBoxDistance2(bvsA[a], bvsB[b]));
-    }
-    // The shortlist ranks all real narrow-phase input pairs, including those
-    // rejected by Local's approximate bound. Global will screen the selected
-    // pairs again using its own conservative geometry and verified incumbent.
-    result.seedLower2 = lower2;
-    result.seedPair = {a, b};
+    // Cache the full OBB bound before any early return. A skipped local
+    // solve still belongs to the domain examined by refinement.
+    float lower2 = fmaxf(0, ggm::getOrientedBoxOrientedBoxDistance2(modelA.bvs[a], modelB.bvs[b]));
+    bounds[slot] = lower2;
     if (Scalar(lower2) > upper2) {
-        result.prunedCount = 1;
-        return result;
+        return {};
     }
 
-    NurbsSurface const* srfa = nurbsA[triangleToSurfaceA[a]];
-    NurbsSurface const* srfb = nurbsB[triangleToSurfaceB[b]];
-    Scalar2 const a0 = uvsA[a * 3];
-    Scalar2 const a1 = uvsA[a * 3 + 1];
-    Scalar2 const a2 = uvsA[a * 3 + 2];
-    Scalar2 const b0 = uvsB[b * 3];
-    Scalar2 const b1 = uvsB[b * 3 + 1];
-    Scalar2 const b2 = uvsB[b * 3 + 2];
+    auto const* srfa = modelA.surfaces[modelA.triangleToSurface[a]];
+    auto const* srfb = modelB.surfaces[modelB.triangleToSurface[b]];
+    Scalar2 const a0 = modelA.uvs[a * 3];
+    Scalar2 const a1 = modelA.uvs[a * 3 + 1];
+    Scalar2 const a2 = modelA.uvs[a * 3 + 2];
+    Scalar2 const b0 = modelB.uvs[b * 3];
+    Scalar2 const b1 = modelB.uvs[b * 3 + 1];
+    Scalar2 const b2 = modelB.uvs[b * 3 + 2];
 
-    // Mixed initialization precedes Global's model validation. Do not let an
-    // invalid input UV reach the cache evaluator before Global can reject it.
+    // Model validation runs later. Keep invalid UVs out of the surface evaluator.
     if (!validLocalUv(srfa, a0) || !validLocalUv(srfa, a1) || !validLocalUv(srfa, a2) || !validLocalUv(srfb, b0) ||
         !validLocalUv(srfb, b1) || !validLocalUv(srfb, b2)) {
-        return result;
+        return {};
     }
 
     if (((a1.x - a0.x) * (a2.y - a0.y) - (a1.y - a0.y) * (a2.x - a0.x)) <= Scalar(1e-10) ||
         ((b1.x - b0.x) * (b2.y - b0.y) - (b1.y - b0.y) * (b2.x - b0.x)) <= Scalar(1e-10)) {
-        return result;
+        return {};
     }
 
     Scalar4 const x = refineLocalPatchPair(srfa, a0, a1, a2, srfb, b0, b1, b2);
 
-    Scalar3 const pa = srfa->getPoint(x.x, x.y);
-    Scalar3 const pb = srfb->getPoint(x.z, x.w);
-    Scalar3 const diff = ggm::minus(pa, pb);
-    Scalar distance2 = ggm::norm2(diff);
-    result.solvedCount = 1;
-    // Failed evaluations cannot shrink the incumbent or poison its reduction.
-    if (isfinite(distance2) && distance2 >= 0) {
-        result.min2 = distance2;
-        if (witness) {
-            *witness = {
-                distance2, a, b, localWitnessBary({x.x, x.y}, a0, a1, a2), localWitnessBary({x.z, x.w}, b0, b1, b2)
-            };
-        }
+    Scalar distance2 = evaluateLocalDistanceSquared(srfa, {x.x, x.y}, srfb, {x.z, x.w});
+    if (!isfinite(distance2) || distance2 < 0) {
+        return {};
     }
-    return result;
+    return {distance2, a, b, localWitnessBary({x.x, x.y}, a0, a1, a2), localWitnessBary({x.z, x.w}, b0, b1, b2)};
 }
 
 static __global__ void refineLocalCandidatesKernel(
-    Bvtt leafPairs,
-    int leafPairCount,
-    AlignedBox const* bvhA,
-    AlignedBox const* bvhB,
-    BV const* bvsA,
-    BV const* bvsB,
-    int depthA,
-    int depthB,
-    int numTriA,
-    int numTriB,
-    int const* triangleToSurfaceA,
-    int const* triangleToSurfaceB,
-    NurbsSurface* const* nurbsA,
-    NurbsSurface* const* nurbsB,
-    Scalar2 const* uvsA,
-    Scalar2 const* uvsB,
-    LocalDistanceRefinementState* state,
-    LocalDistanceWitnessState* witnessState,
-    int2* seedPairs,
-    float* candidateLower2) {
-    using BlockReduce = cub::BlockReduce<LocalNarrowPhaseContribution, localDistanceBlockSize>;
-    __shared__ typename BlockReduce::TempStorage storage;
+    ModelData modelA,
+    ModelData modelB,
+    Bvtt leaves,
+    int slots,
+    float* lower2,
+    LocalDistanceWitnessState* state) {
     __shared__ Scalar upper2;
-    cuda::atomic_ref<Scalar, cuda::thread_scope_device> incumbent(state->min2);
     if (threadIdx.x == 0) {
-        upper2 = incumbent.load(cuda::memory_order_relaxed);
+        cuda::atomic_ref<Scalar, cuda::thread_scope_device> upper(state->upper2);
+        upper2 = upper.load(cuda::memory_order_relaxed);
     }
     __syncthreads();
 
-    int tid = threadIdx.x + blockDim.x * blockIdx.x;
-    LocalDistanceWitness proposal;
-    auto contribution = solveLocalCandidate(
-        tid,
-        leafPairs,
-        leafPairCount,
-        bvsA,
-        bvsB,
-        bvhA,
-        bvhB,
-        depthA,
-        depthB,
-        numTriA,
-        numTriB,
-        triangleToSurfaceA,
-        triangleToSurfaceB,
-        nurbsA,
-        nurbsB,
-        uvsA,
-        uvsB,
-        upper2,
-        witnessState ? &proposal : nullptr);
-    if (candidateLower2 && tid < leafPairCount * 4) {
-        candidateLower2[tid] = contribution.seedPair.x >= 0 ? contribution.seedLower2 : -1;
+    int slot = threadIdx.x + blockDim.x * blockIdx.x;
+    LocalDistanceWitness candidate;
+    if (slot < slots) {
+        candidate = solveLocalCandidate(slot, leaves, modelA, modelB, upper2, lower2);
     }
-    // Returns inside the per-candidate helper only skip that candidate. Every
-    // lane, including tail padding, still participates in this block reduction.
-    auto best = BlockReduce(storage).Reduce(contribution, ReduceLocalNarrowPhase{});
-    if (threadIdx.x == 0) {
-        if (seedPairs) {
-            seedPairs[blockIdx.x] = best.seedPair;
-        }
-        Scalar previous = incumbent.load(cuda::memory_order_relaxed);
-        while (best.min2 < previous &&
-               !incumbent.compare_exchange_weak(previous, best.min2, cuda::memory_order_relaxed)) {
-        }
-        if (best.solvedCount) {
-            atomicAdd(&state->solvedCount, best.solvedCount);
-        }
-        if (best.prunedCount) {
-            atomicAdd(&state->prunedCount, best.prunedCount);
-        }
-    }
-    reduceLocalWitness(proposal, witnessState);
-}
-
-static __global__ void packLocalCandidateKeys(int count, Bvtt candidates, uint64_t* keys) {
-    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < size_t(count)) {
-        keys[i] = (uint64_t(uint32_t(candidates.nodeIndicesA[i])) << 32) | uint32_t(candidates.nodeIndicesB[i]);
-    }
+    reduceLocalWitness(candidate, state);
 }

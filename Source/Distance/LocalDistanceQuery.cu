@@ -1,55 +1,9 @@
-#include "Gpu/Utility.h"
-#include "LocalDistanceQuery.cuh"
 #include "LocalDistanceKernels.cuh"
-#include "ModelBvh.cuh"
-#include "PatchPairQueue.cuh"
-#include "Type.h"
-#include "Gpu/Timer.h"
+
 #include <algorithm>
 #include <bit>
-#include <cmath>
 #include <limits>
-#include <memory>
 #include <stdexcept>
-#include <utility>
-
-// Descend only as far as the two tree depths permit. Expanding both
-// sides multiplies work faster, so choose the depth against a fixed slot target.
-static int chooseBvttExpansionDepth(int depthA, int depthB, int frontierCount, int currentDepth) {
-    int expansionDepth = 1, availableDepth;
-    if (depthA > depthB) {
-        std::swap(depthA, depthB);
-    }
-
-    if (currentDepth < depthA && currentDepth < depthB) {
-        availableDepth = std::min(depthA - currentDepth, depthB - currentDepth);
-        int targetWorkPerPair = 1024 * localDistanceBlockSize * 2 / frontierCount;
-        while ((1 << expansionDepth) * (1 << expansionDepth) < targetWorkPerPair &&
-               currentDepth + expansionDepth < depthA && currentDepth + expansionDepth < depthB) {
-            expansionDepth++;
-        }
-    }
-    else {
-        availableDepth = std::max(depthA - currentDepth, depthB - currentDepth);
-        int targetWorkPerPair = 1024 * localDistanceBlockSize * 2 / frontierCount;
-        while ((1 << expansionDepth) < targetWorkPerPair && currentDepth + expansionDepth < depthB) {
-            expansionDepth++;
-        }
-    }
-
-    return std::min(expansionDepth, availableDepth);
-}
-
-LocalDistanceWorkspace::LocalDistanceWorkspace() = default;
-LocalDistanceWorkspace::~LocalDistanceWorkspace() noexcept = default;
-
-void LocalDistanceWorkspace::releaseFrontiers() noexcept {
-    for (int i = 0; i < 2; ++i) {
-        m_nodeIndicesABuffer[i] = {};
-        m_nodeIndicesBBuffer[i] = {};
-        m_boxDistanceSquaredBuffer[i] = {};
-    }
-}
 
 // Rounded launch sizes and CUDA compaction counters must remain representable as int.
 static int checkedLocalSlotCount(size_t count) {
@@ -78,247 +32,90 @@ Bvtt LocalDistanceWorkspace::reserveFrontier(int index, size_t candidates) {
 }
 
 void LocalDistanceWorkspace::reserve(size_t candidates) {
+    checkedLocalSlotCount(4 * candidates);
     for (int i = 0; i < 2; ++i) {
         reserveFrontier(i, candidates);
     }
+    m_patchLowerBoundsSquared.reallocate(std::max(m_patchLowerBoundsSquared.size(), 4 * candidates));
 }
 
-LocalCandidateCache::~LocalCandidateCache() noexcept = default;
-
-void LocalCandidateCache::reserve(size_t candidates, size_t slots) {
-    if (!m_leafPairKeysBuffer) {
-        clear();
-    }
-    m_leafPairKeysBuffer.reallocate(std::max<size_t>(m_leafPairKeysBuffer.size(), candidates));
-    m_patchLowerBoundsSquaredBuffer.reallocate(std::max<size_t>(m_patchLowerBoundsSquaredBuffer.size(), slots));
-    m_shortlistPairsBuffer.reallocate(
-        std::max<size_t>(
-            m_shortlistPairsBuffer.size(), slots / localDistanceBlockSize + (slots % localDistanceBlockSize != 0)));
+static int blockCount(int slots) {
+    return (slots + localDistanceBlockSize - 1) / localDistanceBlockSize;
 }
 
-void LocalCandidateCache::clear() noexcept {
-    m_shortlistCount = 0;
-    m_leafPairCount = 0;
+// Descend several levels when the frontier is small. Each level produces
+// four child pairs until A reaches a leaf, then two child pairs in B.
+static int expansionDepth(int remaining, int trees, int count) {
+    int target = 1024 * localDistanceBlockSize * 2 / count;
+    int levels = 1;
+    while (levels < remaining && (1 << (levels * trees)) < target) {
+        ++levels;
+    }
+    return levels;
 }
 
-void LocalCandidateCache::reset() noexcept {
-    m_shortlistPairsBuffer = {};
-    m_leafPairKeysBuffer = {};
-    m_patchLowerBoundsSquaredBuffer = {};
-    clear();
-}
-
-LocalCandidateView LocalCandidateCache::view() const noexcept {
-    // Default moves transfer the buffers but leave scalar counts unchanged.
-    if (!m_leafPairKeysBuffer) {
-        return {};
-    }
-    return {
-        m_leafPairKeysBuffer.data(),
-        m_leafPairCount,
-        m_patchLowerBoundsSquaredBuffer.data(),
-        m_shortlistPairsBuffer.data(),
-        m_shortlistCount
-    };
-}
-
-void findLocalCandidates(
-    ModelData const& modelA,
-    ModelData const& modelB,
-    LocalDistanceResult& result,
-    LocalDistanceOptions const& options,
-    LocalCandidateCache* candidateCache,
-    LocalDistanceWorkspace* workspace,
-    bool evaluatePoints) {
-    if (options.seedTriangleA < 0 || options.seedTriangleA >= modelA.triangleCount || options.seedTriangleB < 0 ||
-        options.seedTriangleB >= modelB.triangleCount) {
-        throw std::invalid_argument("Local seed triangle index is outside the model");
-    }
-    std::unique_ptr<LocalDistanceWorkspace> temporary;
-    if (!workspace) {
-        temporary = std::make_unique<LocalDistanceWorkspace>();
-        workspace = temporary.get();
-    }
-    auto& scratch = *workspace;
-    Bvtt frontiers[2]{};
-    float* deviceUpperDistanceSquared = nullptr;
-    LocalDistanceRefinementState* deviceRefinementState = nullptr;
-    LocalDistanceWitnessState* deviceWitnessState = nullptr;
-    result = {};
-    if (candidateCache) {
-        candidateCache->clear();
-    }
-    int* deviceFrontierCount = nullptr;
+LocalCandidates LocalDistanceWorkspace::findCandidates(ModelData const& modelA, ModelData const& modelB) {
     try {
-        deviceUpperDistanceSquared = scratch.m_upperDistanceSquared.data();
-        deviceFrontierCount = scratch.m_frontierCount.data();
-        frontiers[0] = scratch.reserveFrontier(0, 1);
+        int index = 0;
+        Bvtt frontier = reserveFrontier(index, 1);
+        int count = 1;
+        int depth = 1;
+        m_timer.tick();
+        initializeBvttRootKernel<<<1, 1>>>(modelA, modelB, frontier, m_witness.data());
 
-        int frontierIndex = 0, outputIndex = 1;
-        int currentDepth = 1;
+        while (count > 0 && depth < modelB.bvhDepth) {
+            bool both = depth < modelA.bvhDepth;
+            int remaining = (both ? modelA.bvhDepth : modelB.bvhDepth) - depth;
+            int levelsB = expansionDepth(remaining, both ? 2 : 1, count);
+            int levelsA = both ? levelsB : 0;
+            int slots = checkedLocalSlotCount(size_t(count) << (levelsA + levelsB));
 
-        deviceWitnessState = scratch.m_witness.data();
-        auto& timer = scratch.m_timer;
-        timer.tick();
-        if (deviceWitnessState) {
-            initLocalWitness<<<1, 1>>>(
-                options.seedTriangleA,
-                options.seedTriangleB,
-                modelA.uvs,
-                modelB.uvs,
-                modelA.triangleToSurface,
-                modelB.triangleToSurface,
-                modelA.surfaces,
-                modelB.surfaces,
-                deviceWitnessState);
-        }
-        initializeBvttRootKernel<<<1, 1>>>(
-            modelA.bvh,
-            modelB.bvh,
-            modelA.vertices,
-            modelB.vertices,
-            frontiers[frontierIndex],
-            options.seedTriangleA,
-            options.seedTriangleB,
-            deviceUpperDistanceSquared);
-
-        // Broad phase alternates two frontiers. Refresh buffer views after every
-        // growth, because reallocate may change their device addresses.
-        int frontierCount = 1;
-        while (frontierCount > 0 && currentDepth < std::max(modelA.bvhDepth, modelB.bvhDepth)) {
-            CHECK_CUDA(cudaMemset(deviceFrontierCount, 0, sizeof(*deviceFrontierCount)));
-            int expansionDepth =
-                chooseBvttExpansionDepth(modelA.bvhDepth, modelB.bvhDepth, frontierCount, currentDepth);
-            int expansion = currentDepth < modelA.bvhDepth && currentDepth < modelB.bvhDepth ? (expansionDepth << 1)
-                                                                                             : expansionDepth;
-            int outputSlotCount = checkedLocalSlotCount(size_t(frontierCount) * (size_t{1} << expansion));
-            frontiers[outputIndex] = scratch.reserveFrontier(outputIndex, outputSlotCount);
-            if (currentDepth < modelA.bvhDepth && currentDepth < modelB.bvhDepth) {
-                traverseBvttTwoTreesKernel<<<
-                    (outputSlotCount + unsigned(localDistanceBlockSize - 1)) / unsigned(localDistanceBlockSize),
-                    localDistanceBlockSize>>>(
-                    modelA.bvh,
-                    modelB.bvh,
-                    modelA.vertices,
-                    modelB.vertices,
-                    modelA.triangleCount,
-                    modelB.triangleCount,
-                    currentDepth,
-                    expansionDepth,
-                    frontiers[frontierIndex],
-                    frontierCount,
-                    frontiers[outputIndex],
-                    deviceFrontierCount,
-                    deviceUpperDistanceSquared,
-                    deviceWitnessState);
-            }
-            else {
-                traverseBvttOneTreeKernel<<<
-                    (outputSlotCount + unsigned(localDistanceBlockSize - 1)) / unsigned(localDistanceBlockSize),
-                    localDistanceBlockSize>>>(
-                    modelA.bvh,
-                    modelB.bvh,
-                    modelA.vertices,
-                    modelB.vertices,
-                    modelA.triangleCount,
-                    modelB.triangleCount,
-                    modelA.bvhDepth,
-                    currentDepth,
-                    expansionDepth,
-                    frontiers[frontierIndex],
-                    frontierCount,
-                    frontiers[outputIndex],
-                    deviceFrontierCount,
-                    deviceUpperDistanceSquared,
-                    deviceWitnessState);
-            }
-
-            currentDepth += expansionDepth;
-            std::swap(frontierIndex, outputIndex);
-
-            CHECK_CUDA(cudaMemcpy(&frontierCount, deviceFrontierCount, sizeof(int), cudaMemcpyDeviceToHost));
-        }
-
-        // Each final leaf contains at most two patches on either side: four
-        // candidate slots. Preserve this complete input before OBB/FW rejection.
-        int candidateSlotCount = checkedLocalSlotCount(size_t(frontierCount) * 4);
-        if (candidateCache && frontierCount > 0) {
-            candidateCache->reserve(frontierCount, candidateSlotCount);
-            candidateCache->m_leafPairCount = frontierCount;
-            packLocalCandidateKeys<<<
-                (frontierCount + unsigned(localDistanceBlockSize - 1)) / unsigned(localDistanceBlockSize),
-                localDistanceBlockSize>>>(
-                frontierCount, frontiers[frontierIndex], candidateCache->m_leafPairKeysBuffer.data());
-        }
-        deviceRefinementState = scratch.m_refinementState.data();
-        initLocalNarrowPhase<<<1, 1>>>(deviceUpperDistanceSquared, deviceRefinementState);
-        if (candidateSlotCount > 0) {
-            if (candidateCache) {
-                candidateCache->m_shortlistCount = static_cast<int>(
-                    (candidateSlotCount + unsigned(localDistanceBlockSize - 1)) / unsigned(localDistanceBlockSize));
-            }
-            refineLocalCandidatesKernel<<<
-                (candidateSlotCount + unsigned(localDistanceBlockSize - 1)) / unsigned(localDistanceBlockSize),
-                localDistanceBlockSize>>>(
-                frontiers[frontierIndex],
-                frontierCount,
-                modelA.bvh,
-                modelB.bvh,
-                modelA.bvs,
-                modelB.bvs,
-                modelA.bvhDepth,
-                modelB.bvhDepth,
-                modelA.triangleCount,
-                modelB.triangleCount,
-                modelA.triangleToSurface,
-                modelB.triangleToSurface,
-                modelA.surfaces,
-                modelB.surfaces,
-                modelA.uvs,
-                modelB.uvs,
-                deviceRefinementState,
-                deviceWitnessState,
-                candidateCache ? candidateCache->m_shortlistPairsBuffer.data() : nullptr,
-                candidateCache ? candidateCache->m_patchLowerBoundsSquaredBuffer.data() : nullptr);
-        }
-
-        LocalDistanceRefinementState state;
-        CHECK_CUDA(cudaMemcpy(&state, deviceRefinementState, sizeof(state), cudaMemcpyDeviceToHost));
-        LocalDistanceWitnessState proposal;
-        CHECK_CUDA(cudaMemcpy(&proposal, deviceWitnessState, sizeof(proposal), cudaMemcpyDeviceToHost));
-        result.witness = proposal.best;
-
-        if (evaluatePoints) {
-            // The pruning threshold can come from saved float vertices. Publish
-            // the separation of the actual returned surface points instead.
-            auto const& best = proposal.best;
-            reevaluateSurfaceDistanceWitness(
-                {0, best.triangleA, best.triangleB, best.baryA, best.baryB},
+            index ^= 1;
+            Bvtt next = reserveFrontier(index, slots);
+            depth += levelsB;
+            CHECK_CUDA(cudaMemset(m_frontierCount.data(), 0, sizeof(int)));
+            traverseBvttKernel<<<blockCount(slots), localDistanceBlockSize>>>(
                 modelA,
                 modelB,
-                scratch.m_checkedWitness.data());
-            SurfaceDistanceWitness checked;
-            CHECK_CUDA(cudaMemcpy(&checked, scratch.m_checkedWitness.data(), sizeof(checked), cudaMemcpyDeviceToHost));
-            if (!std::isfinite(checked.distance)) {
-                throw std::runtime_error("Local query could not evaluate its surface-point pair");
-            }
-            result.distanceSquared = checked.distanceSquared;
-            result.pointA = checked.pointA;
-            result.pointB = checked.pointB;
+                depth,
+                levelsA,
+                levelsB,
+                frontier,
+                count,
+                next,
+                m_frontierCount.data(),
+                m_witness.data());
+            m_frontierCount.copyToHost(&count);
+            frontier = next;
         }
-        result.narrowPhaseSolvedCount = state.solvedCount;
-        result.narrowPhasePrunedCount = state.prunedCount;
 
-        result.gpuTimeMs = timer.tock() * 1000.0f;
+        // A leaf covers one or two patches. Preserve all four slots, including
+        // pairs skipped by FW, so refinement can apply its own verified bound.
+        int slots = checkedLocalSlotCount(4 * size_t(count));
+        if (slots > 0) {
+            m_patchLowerBoundsSquared.reallocate(std::max<size_t>(m_patchLowerBoundsSquared.size(), slots));
+            refineLocalCandidatesKernel<<<blockCount(slots), localDistanceBlockSize>>>(
+                modelA, modelB, frontier, slots, m_patchLowerBoundsSquared.data(), m_witness.data());
+        }
+
+        LocalDistanceWitnessState state;
+        m_witness.copyToHost(&state);
+        auto const& best = state.best;
+        return {
+            {frontier.nodeIndicesA, frontier.nodeIndicesB, count, m_patchLowerBoundsSquared.data()},
+            {0, best.triangleA, best.triangleB, best.baryA, best.baryB},
+            m_timer.tock() * 1000.0f
+        };
     }
     catch (...) {
+        // Leave room for bounded full-domain enumeration after an allocation failure.
         LOG_CUDA(cudaDeviceSynchronize());
-        // Free the large frontiers so Global can proceed after an allocation
-        // failure. The fixed-size state remains allocated for workspace reuse.
-        scratch.releaseFrontiers();
-        if (candidateCache) {
-            candidateCache->reset();
+        for (int i = 0; i < 2; ++i) {
+            m_nodeIndicesABuffer[i] = {};
+            m_nodeIndicesBBuffer[i] = {};
+            m_boxDistanceSquaredBuffer[i] = {};
         }
+        m_patchLowerBoundsSquared = {};
         throw;
     }
 }

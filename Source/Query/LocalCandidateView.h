@@ -1,19 +1,12 @@
 #pragma once
 
-#include "Type.h"
-
-#include <cstdint>
-
-// Borrowed device arrays from one Local query. Counts define valid prefixes;
-// the cache keeps ownership and must outlive the synchronous Global query.
+// Device arrays borrowed from the last BVTT frontier. They remain valid until
+// the workspace is reserved, queried again or destroyed.
 struct LocalCandidateView {
-    // Complete broad-phase leaf-pair coverage, before OBB/FW rejection.
-    uint64_t const* leafPairKeys = nullptr;
+    int const* nodeIndicesA = nullptr;
+    int const* nodeIndicesB = nullptr;
     int leafPairCount = 0;
-    // Four squared patch-pair OBB bounds per leaf pair; padding slots are -1.
-    float const* patchLowerBoundsSquared = nullptr;
 
-    // Optional per-block shortlist; it improves U but does not cover the model.
-    int2 const* shortlistPairs = nullptr;
-    int shortlistCount = 0;
+    // Leaf pair i uses slots 4*i + offsetA + 2*offsetB. Padding is -1.
+    float const* patchLowerBoundsSquared = nullptr;
 };
