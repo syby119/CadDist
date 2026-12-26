@@ -1,0 +1,3 @@
+[submodule "Vendor/GGM"]
+	path = Vendor/GGM
+	url = https://github.com/syby119/GGM.git
