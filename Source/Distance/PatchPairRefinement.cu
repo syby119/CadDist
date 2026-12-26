@@ -1,3 +1,7 @@
+// Queue and initialization kernels instantiate identical CUB reductions in
+// separate CUDA translation units. Give the queue its own registration names.
+#define THRUST_CUB_WRAPPED_NAMESPACE caddist_queue
+
 #include "DirectedRounding.cuh"
 #include "PatchPairRefinement.cuh"
 #include "PatchPairQueue.cuh"
@@ -13,6 +17,8 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+
+namespace cub = caddist_queue::cub;
 
 static __device__ bool samePoint(Scalar2 a, Scalar2 b) {
     return a.x == b.x && a.y == b.y;
