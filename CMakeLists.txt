@@ -26,6 +26,8 @@ add_library(CadDistCore STATIC
     Source/App/BrepLoader.cpp
     Source/App/NurbsSurface.cpp
     Source/Distance/ModelBvh.cu
+    Source/Distance/PatchPairDistanceBounds.cu
+    Source/Distance/PatchPairRefinement.cu
 )
 add_library(CadDist::Core ALIAS CadDistCore)
 target_include_directories(CadDistCore PUBLIC Include Base PRIVATE Source)
