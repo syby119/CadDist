@@ -1,27 +1,77 @@
 # CadDist
 
-CadDist 使用 C++20 和 CUDA C++20。当前可执行目标只编译 `Source/Main.cpp`，
-运行后输出 `CadDist`。
+CadDist 在 GPU 上计算两个 IBrep2 模型的曲面最小距离。查询采用 **Mix**，
+返回距离上下界、曲面点对和停止状态。代码基于 gCadDist 的 `mix` 分支
+（`3907525`），使用本仓库的 `Base/Gpu` 和 `Vendor/GGM`。
+
+**误差范围**　当前区间针对 IBrep2 保存的 UV 三角形在 NURBS 曲面上的像。
+文件没有原始裁剪环或参数曲线，`Converged` 仅表示在这个离散参数域上达到容差。
+见[裁剪误差示例](Docs/Mix.md#裁剪误差示例)。
 
 ## 构建与运行
 
-构建需要 CMake 3.25 或更高版本、支持 C++20 的编译器和 NVIDIA CUDA Toolkit。
-在 Windows 上使用 Visual Studio 2022 时，在仓库根目录运行以下命令。
+构建需要 CMake 3.25 及以上版本、C++20 编译器和支持 CUDA C++20 的 NVIDIA CUDA Toolkit。
+运行查询需要兼容的 NVIDIA GPU。首次检出后，在仓库根目录初始化 GGM。
 
-```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release --parallel
-.\build\Release\CadDist.exe
+```shell
+git submodule update --init -- Vendor/GGM
 ```
 
-## 基础模块
+在 Visual Studio 2022 的 x64 开发者 PowerShell 中使用 Ninja 预设。
 
-- `Base/Common` 提供应用循环、窗口、输入、事件和计时工具。
-- `Base/Graphics` 封装 OpenGL 上下文、着色器、缓冲区、纹理和帧缓冲。
-- `Base/Gpu` 封装 CUDA 内存、流、事件、纹理和 OpenGL 资源映射。
+```powershell
+cmake --preset windows-vs-release
+cmake --build --preset windows-vs-release --parallel 4
+ctest --test-dir out/build/windows-vs-release --output-on-failure
+.\out\build\windows-vs-release\CadDist.exe
+.\out\build\windows-vs-release\CadDist.exe Assets/spin1.ibrep2 Assets/spin2.ibrep2
+```
 
-这些模块尚未加入可执行目标。编译全部模块还需要 GLFW、GLAD 和 GLM，
-并将 `Base` 加入头文件搜索路径。
+Linux 或 WSL2 可使用 `linux-gcc-release` 预设。Visual Studio 多配置生成器也可直接使用
+`cmake -S . -B build -G "Visual Studio 17 2022" -A x64` 和
+`cmake --build build --config Release`。
+
+默认使用单精度、CUDA 架构 `86`。在配置时可用 `-DCADDIST_USE_DOUBLE=ON` 切换到双精度，
+用 `-DCMAKE_CUDA_ARCHITECTURES=native` 为本机 GPU 编译。
+
+## 查询
+
+`CadDist [<a.ibrep2> <b.ibrep2>] [mix]` 无参数时使用仓库内的两个 spin 示例。
+退出码 `0` 表示收敛，`1` 表示参数、输入、数值或运行错误，`2` 表示达到预算或精度限制。
+遇到限制时应检查剩余区间。查询使用的三角形顺序由 BVH 决定，点对顺序可能与文件顺序不同。
+
+C++ 目标链接 `CadDist::Core`，通过 [DistanceQueryApp](Include/App/DistanceQuery.h) 复用模型和工作区。
+
+```cpp
+#include "App/DistanceQuery.h"
+
+DistanceQueryApp app("a.ibrep2", "b.ibrep2");
+MixOptions options;
+options.relativeTolerance = Scalar(1e-6);
+auto result = app.runMix(options);
+```
+
+## 工具
+
+| 目标 | 用途 |
+| --- | --- |
+| `extendIBrep` | 将 `.ibrep` 转成包含二阶导数界的 `.ibrep2`，或用 `--recompute-bounds` 重算导数界 |
+| `splitIBrepKnots` | 沿节点线细分现有 UV 三角形并更新导数界 |
+| `validateIBrep2` | 抽样检查导数界并写出 JSON 报告 |
+| `fillIBrepOBBs` | 采样拟合 OBB，需要 Eigen3 和 `-DCADDIST_BUILD_OBB_TOOL=ON` |
+| `benchmarkMix` | 重复查询并报告距离区间、点对验证、队列用量和计时 |
+
+Ninja 构建将工具放在对应构建目录的 `Tools/` 下。示例命令使用独立的输出路径。
+
+```powershell
+$tools = ".\out\build\windows-vs-release\Tools"
+& "$tools\extendIBrep.exe" Assets/spin1.ibrep out/spin1.ibrep2
+& "$tools\validateIBrep2.exe" out/spin1.ibrep2 out/spin1-check.json
+& "$tools\benchmarkMix.exe" Assets/spin1.ibrep2 Assets/spin2.ibrep2 5
+```
+
+命令行查询只使用 `Base/Gpu` 的 CUDA 资源封装。窗口与图形模块 `Base/Common`、
+`Base/Graphics` 及 CUDA–OpenGL 互操作仍独立维护，构建查询程序无需 GLFW、GLAD 或 GLM。
 
 ## 开发
 
