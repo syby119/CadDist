@@ -28,6 +28,7 @@ add_library(CadDistCore STATIC
     Source/Distance/ModelBvh.cu
     Source/Distance/PatchPairDistanceBounds.cu
     Source/Distance/PatchPairRefinement.cu
+    Source/Distance/LocalDistanceQuery.cu
 )
 add_library(CadDist::Core ALIAS CadDistCore)
 target_include_directories(CadDistCore PUBLIC Include Base PRIVATE Source)
