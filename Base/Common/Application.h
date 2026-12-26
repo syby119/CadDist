@@ -1,0 +1,71 @@
+#pragma once
+
+#include <Common/Input/Input.h>
+#include <Common/Window.h>
+#include <Common/Event/Event.h>
+#include <Common/Event/EventQueue.h>
+#include <Common/Event/WindowEvent.h>
+#include <Common/Timer.h>
+
+#include <filesystem>
+
+class Application {
+public:
+    struct Config {
+        Window::Config windowConfig;
+        std::filesystem::path assetRootDir;
+    };
+
+public:
+    explicit Application(Config const& config);
+
+    virtual ~Application() = default;
+
+    void run();
+
+    void close();
+
+protected:
+    Window m_window;
+
+    Input m_input;
+
+protected:
+    float getDeltaTime() const noexcept {
+        return m_deltaTime;
+    }
+
+    void resetClock() noexcept;
+
+    std::filesystem::path getAssetPath(std::filesystem::path const& relativePath) const {
+        return m_assetRootDir / relativePath;
+    }
+
+    virtual void handleEvent(Event& event) = 0;
+
+    virtual void renderFrame() = 0;
+
+private:
+    /* application states */
+    bool m_running{true};
+    bool m_minimized{false};
+
+    /* asset root directory */
+    std::filesystem::path m_assetRootDir;
+
+    /* delta time */
+    Timer m_clock;
+    float m_deltaTime{0.0};
+
+    /* event queue */
+    EventQueue m_eventQueue;
+
+private:
+    void onEvent(Event& event);
+
+    bool onWindowResize(WindowResizeEvent& event);
+
+    bool onWindowIconify(WindowIconifyEvent& event);
+
+    bool onWindowClose(WindowCloseEvent& event);
+};
