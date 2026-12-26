@@ -1,14 +1,54 @@
-﻿# common build
-build
+# CMake build trees, including out/build/<presetName>
+build/
+build-*/
+cmake-build-*/
+out/
 
-# Visual Studio Code
-**/.vscode
-
-# Visual Studio CMake Integration
-.vs
-out
+# VS Code and Visual Studio local settings
+.vscode/
+.vs/
+*.suo
+*.vcxproj.user
 CMakeSettings.json
 CMakeUserPresets.json
+
+# CMake and Ninja files from in-source builds
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+compile_commands.json
+build.ninja
+.ninja_deps
+.ninja_log
+
+# Visual Studio generated projects and build directories
+/*.sln
+/*.vcxproj
+/*.vcxproj.filters
+/*.dir/
+/x64/
+/Win32/
+/ARM64/
+[Dd]ebug/
+[Rr]elease/
+RelWithDebInfo/
+MinSizeRel/
+bin/
+obj/
+
+# Compiler and linker output from single-file builds
+*.o
+*.obj
+*.pch
+*.pdb
+*.idb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+a.out
 
 # Prepared benchmark inputs (reproducible from benchmarks/manifest.json)
 /data/benchmarks/
