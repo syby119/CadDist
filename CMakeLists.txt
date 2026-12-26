@@ -48,9 +48,14 @@ function(caddist_executable target source)
     add_executable(${target} ${source})
     target_link_libraries(${target} PRIVATE CadDist::Core)
     set_target_properties(${target} PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
-    if(CMAKE_GENERATOR MATCHES "Visual Studio" AND source MATCHES "\\.cpp$")
-        # MSBuild needs a CUDA source to link device symbols from the core archive.
-        target_sources(${target} PRIVATE "${PROJECT_SOURCE_DIR}/Source/CudaDeviceLink.cu")
+    if(CMAKE_GENERATOR MATCHES "Visual Studio")
+        # MSBuild resolves relative library paths against the link directories
+        # when deciding whether changes to CadDistCore require a new device link.
+        target_link_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+        if(source MATCHES "\\.cpp$")
+            # C++ entry points still need a CUDA source to trigger device linking.
+            target_sources(${target} PRIVATE "${PROJECT_SOURCE_DIR}/Source/CudaDeviceLink.cu")
+        endif()
     endif()
 endfunction()
 
