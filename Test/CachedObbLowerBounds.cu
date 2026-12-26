@@ -51,7 +51,7 @@ static Output enumerate(
     if (boxLower == 0) {
         b = a;
     }
-    uint64_t const key = leafKeys ? (uint64_t(2) << 32) | uint32_t(leafB) : 0;
+    uint64_t const key = leafKeys ? (uint64_t(2) << 32) | uint32_t(leafB) : (uint64_t(1) << 32) | 1;
     gpu::Buffer<SurfacePatchBox> boxesA(count), boxesB(count);
     gpu::Buffer<uint64_t> keys(1), counts(1), offsets(2), raw(1);
     gpu::Buffer<float> squared(cache.size());
@@ -61,27 +61,16 @@ static Output enumerate(
     CHECK_CUDA(cudaMemcpy(boxesA.data(), a.data(), a.size() * sizeof(a[0]), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(boxesB.data(), b.data(), b.size() * sizeof(b[0]), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(keys.data(), &key, sizeof(key), cudaMemcpyHostToDevice));
+    if (!useCache) {
+        cache.fill(-1);
+    }
     CHECK_CUDA(cudaMemcpy(squared.data(), cache.data(), sizeof(cache), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemset(raw.data(), 0, sizeof(uint64_t)));
-    LocalCandidateCoverage local{keys.data(), 1, leafKeys ? 2 : 1, !leafKeys, useCache ? squared.data() : nullptr};
+    LocalCandidateView local{keys.data(), 1, squared.data()};
+    int first = leafKeys ? 2 : 1;
+    InitialPairOutput output{counts.data(), lower.data(), raw.data()};
     localCandidatePairsKernel<<<1, 32>>>(
-        count,
-        count,
-        leafKeys ? 2 : 1,
-        boxesA.data(),
-        boxesB.data(),
-        local,
-        upper,
-        counts.data(),
-        lower.data(),
-        nullptr,
-        nullptr,
-        nullptr,
-        0,
-        0,
-        0,
-        0,
-        raw.data());
+        count, count, first, first, boxesA.data(), boxesB.data(), local, upper, output);
     CHECK_CUDA(cudaGetLastError());
     Output result{};
     counts.copyToHost(&result.count);
@@ -93,24 +82,15 @@ static Output enumerate(
     if (pageBegin >= pageEnd) {
         return result;
     }
+    output.rawCount = nullptr;
+    output.offsets = offsets.data();
+    output.pairs = pairs.data();
+    output.bounds = bounds.data();
+    output.begin = pageBegin;
+    output.end = pageEnd;
+    output.inheritedLower = inherited;
     localCandidatePairsKernel<<<1, 32>>>(
-        count,
-        count,
-        leafKeys ? 2 : 1,
-        boxesA.data(),
-        boxesB.data(),
-        local,
-        upper,
-        counts.data(),
-        lower.data(),
-        offsets.data(),
-        pairs.data(),
-        bounds.data(),
-        pageBegin,
-        pageEnd,
-        0,
-        inherited,
-        nullptr);
+        count, count, first, first, boxesA.data(), boxesB.data(), local, upper, output);
     CHECK_CUDA(cudaGetLastError());
     uint64_t emittedCount = 0;
     counts.copyToHost(&emittedCount);

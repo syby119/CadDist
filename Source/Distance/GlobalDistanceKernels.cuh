@@ -6,7 +6,6 @@
 #include "DirectedRounding.cuh"
 #include <cub/device/device_reduce.cuh>
 #include <cub/device/device_scan.cuh>
-#include <cub/device/device_radix_sort.cuh>
 #include <algorithm>
 #include <cmath>
 
@@ -198,33 +197,6 @@ static __global__ void seedPairsKernel(
     pairs[i] = {rootDomain(triangleA), rootDomain(triangleB)};
 }
 
-static __global__ void selectLocalSeedPairsKernel(
-    int count,
-    int2 const* candidates,
-    int countA,
-    int countB,
-    SurfacePatchBox const* boxesA,
-    SurfacePatchBox const* boxesB,
-    Scalar upper,
-    SurfacePatchPair* pairs,
-    int* counts) {
-    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= size_t(count)) {
-        return;
-    }
-    auto pair = candidates[i];
-    if (pair.x < 0 || pair.x >= countA || pair.y < 0 || pair.y >= countB) {
-        return;
-    }
-    atomicAdd(counts, 1);
-    if (boxDistanceLower(boxesA[pair.x], boxesB[pair.y]) >= upper) {
-        atomicAdd(counts + 1, 1);
-        return;
-    }
-    int index = atomicAdd(counts + 2, 1);
-    pairs[index] = {rootDomain(pair.x), rootDomain(pair.y)};
-}
-
 // Stackless DFS over the complete heap. Moving to a sibling or climbing until
 // a right sibling exists visits every unpruned subtree without a fixed stack.
 static __device__ int nextSubtree(int node) {
@@ -234,146 +206,103 @@ static __device__ int nextSubtree(int node) {
     return node == 1 ? 0 : node + 1;
 }
 
-static __device__ int triangleLeaf(int triangle, int count, int firstLeaf) {
-    int node = 1;
-    while (node < firstLeaf) {
-        int left = count - count / 2;
-        if (triangle < left) {
-            node *= 2;
-            count = left;
+// First count and bound each group, then replay only groups intersecting a
+// requested page. Each group owns [offsets[i], offsets[i+1]) in both traversals.
+struct InitialPairOutput {
+    uint64_t* counts = nullptr;
+    Scalar* lowerValues = nullptr;
+    uint64_t* rawCount = nullptr;
+
+    uint64_t const* offsets = nullptr;
+    SurfacePatchPair* pairs = nullptr;
+    PatchPairDistanceBounds* bounds = nullptr;
+    uint64_t begin = 0;
+    uint64_t end = 0;
+    Scalar inheritedLower = 0;
+
+    __device__ bool intersects(size_t i) const {
+        return !offsets || (offsets[i + 1] > begin && offsets[i] < end);
+    }
+
+    __device__ void emit(size_t i, uint64_t rank, int a, int b, Scalar lower) const {
+        if (!offsets) {
+            return;
         }
-        else {
-            node = 2 * node + 1;
-            triangle -= left;
-            count /= 2;
+        uint64_t index = offsets[i] + rank;
+        if (index < begin || index >= end) {
+            return;
+        }
+        size_t write = size_t(index - begin);
+        pairs[write] = {rootDomain(a), rootDomain(b)};
+        PatchPairDistanceBounds pending{};
+        pending.lowerBound = ::fmax(lower, inheritedLower);
+        pending.upperBound = std::numeric_limits<Scalar>::infinity();
+        pending.status = PatchPairBoundsStatus::NeedsEvaluation;
+        bounds[write] = pending;
+    }
+
+    __device__ void finish(size_t i, uint64_t count, Scalar lower) const {
+        if (counts) {
+            counts[i] = count;
+            lowerValues[i] = lower;
         }
     }
-    return node;
-}
-
-static __device__ bool localContains(LocalCandidateCoverage const& local, int a, int b) {
-    uint64_t key = (uint64_t(uint32_t(a)) << 32) | uint32_t(b);
-    int begin = 0, end = local.count;
-    while (begin < end) {
-        int middle = begin + (end - begin) / 2;
-        if (local.keys[middle] < key) {
-            begin = middle + 1;
-        }
-        else {
-            end = middle;
-        }
-    }
-    return begin < local.count && local.keys[begin] == key;
-}
-
-static __device__ Scalar certifiedPairLower(
-    int a,
-    int b,
-    SurfacePatchBox const* boxesA,
-    SurfacePatchBox const* boxesB,
-    LocalCandidateCoverage const& local) {
-    return boxDistanceLower(boxesA[a], boxesB[b]);
-}
-
-static __device__ void emitInitialPair(
-    int a,
-    int b,
-    Scalar lower,
-    Scalar inheritedLower,
-    size_t write,
-    SurfacePatchPair* pairs,
-    PatchPairDistanceBounds* bounds) {
-    pairs[write] = {rootDomain(a), rootDomain(b)};
-    PatchPairDistanceBounds pending{};
-    pending.lowerBound = ::fmax(lower, inheritedLower);
-    pending.upperBound = std::numeric_limits<Scalar>::infinity();
-    pending.status = PatchPairBoundsStatus::NeedsEvaluation;
-    bounds[write] = pending;
-}
+};
 
 static __global__ void localCandidatePairsKernel(
     int countA,
     int countB,
+    int firstLeafA,
     int firstLeafB,
     SurfacePatchBox const* boxesA,
     SurfacePatchBox const* boxesB,
-    LocalCandidateCoverage local,
+    LocalCandidateView local,
     Scalar upper,
-    uint64_t* counts,
-    Scalar* lowerValues,
-    uint64_t const* offsets,
-    SurfacePatchPair* pairs,
-    PatchPairDistanceBounds* bounds,
-    uint64_t pageBegin,
-    uint64_t pageEnd,
-    size_t outputBegin,
-    Scalar inheritedLower,
-    uint64_t* rawCount) {
+    InitialPairOutput output) {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= size_t(local.count)) {
+    if (i >= size_t(local.leafPairCount) || !output.intersects(i)) {
         return;
     }
-    if (pairs && (offsets[i + 1] <= pageBegin || offsets[i] >= pageEnd)) {
-        return;
+
+    // BVTT visits each leaf pair once. Keep frontier order so each OBB bound
+    // remains paired with its patch even when a leaf holds only one triangle.
+    uint64_t key = local.leafPairKeys[i];
+    int2 ar = leafRange(int(key >> 32) - firstLeafA, firstLeafA, countA);
+    int2 br = leafRange(int(uint32_t(key)) - firstLeafB, firstLeafB, countB);
+    if (output.rawCount) {
+        atomicAdd(
+            reinterpret_cast<unsigned long long*>(output.rawCount),
+            static_cast<unsigned long long>((ar.y - ar.x) * (br.y - br.x)));
     }
+
     uint64_t count = 0;
     Scalar lower = upper;
-    // Duplicate keys do not duplicate regions in the coverage partition.
-    auto key = local.keys[i];
-    int a = int(key >> 32), b = int(uint32_t(key));
-    bool valid = local.triangles
-                     ? (a >= 0 && a < countA && b >= 0 && b < countB)
-                     : (a >= local.firstLeafA && a < 2 * local.firstLeafA && b >= firstLeafB && b < 2 * firstLeafB);
-    if (valid && (i == 0 || local.keys[i - 1] != key)) {
-        int2 ar = local.triangles ? int2{a, a + 1} : leafRange(a - local.firstLeafA, local.firstLeafA, countA);
-        int2 br = local.triangles ? int2{b, b + 1} : leafRange(b - firstLeafB, firstLeafB, countB);
-        if (rawCount) {
-            atomicAdd(
-                reinterpret_cast<unsigned long long*>(rawCount),
-                static_cast<unsigned long long>((ar.y - ar.x) * (br.y - br.x)));
-        }
-        for (int ta = ar.x; ta < ar.y; ++ta) {
-            for (int tb = br.x; tb < br.y; ++tb) {
-                Scalar distance = certifiedPairLower(ta, tb, boxesA, boxesB, local);
-                if (local.lower2) {
-                    size_t slot = local.triangles ? i : 4 * i + (ta - ar.x) + 2 * (tb - br.x);
-                    float cached = local.lower2[slot];
-                    // Compare squared quantities first; retain unknown/nonfinite
-                    // bounds. Padding never appears in these actual leaf ranges.
-                    if (::isfinite(cached) && cached >= 0) {
-                        if (Scalar(cached) >= multiplyRoundedUp(upper, upper)) {
-                            continue;
-                        }
-                        // The same trusted cache already supports exclusion.
-                        // Keep its distance floor for retained regions too;
-                        // queued evaluations and descendants preserve this floor.
-                        distance = ::fmax(distance, sqrtRoundedDown(Scalar(cached)));
-                    }
-                }
-                if (distance >= upper) {
+    Scalar upper2 = multiplyRoundedUp(upper, upper);
+    for (int ta = ar.x; ta < ar.y; ++ta) {
+        for (int tb = br.x; tb < br.y; ++tb) {
+            Scalar distance = boxDistanceLower(boxesA[ta], boxesB[tb]);
+            size_t slot = 4 * i + (ta - ar.x) + 2 * (tb - br.x);
+            float cached = local.patchLowerBoundsSquared[slot];
+            // Compare in squared units, rounding U^2 up. For retained pairs
+            // round the OBB floor down when converting back to distance.
+            if (::isfinite(cached) && cached >= 0) {
+                if (Scalar(cached) >= upper2) {
                     continue;
                 }
-                lower = ::fmin(lower, distance);
-                uint64_t candidate = pairs ? offsets[i] + count : 0;
-                if (pairs && candidate >= pageBegin && candidate < pageEnd) {
-                    emitInitialPair(
-                        ta, tb, distance, inheritedLower, outputBegin + size_t(candidate - pageBegin), pairs, bounds);
-                }
-                ++count;
+                distance = ::fmax(distance, sqrtRoundedDown(Scalar(cached)));
             }
+            if (distance >= upper) {
+                continue;
+            }
+            lower = ::fmin(lower, distance);
+            output.emit(i, count, ta, tb, distance);
+            ++count;
         }
     }
-    if (counts) {
-        counts[i] = count;
-    }
-    if (lowerValues) {
-        lowerValues[i] = lower;
-    }
+    output.finish(i, count, lower);
 }
 
-// The same traversal counts and emits candidates, using one fixed feasible U.
-// A CUB 64-bit exclusive scan separates the two passes, and the host checks the
-// total before the emitting pass. No truncated candidate list can be accepted.
+// With no usable frontier, traverse all of B once per triangle in A.
 static __global__ void initialPairsKernel(
     int countA,
     int countB,
@@ -382,27 +311,12 @@ static __global__ void initialPairsKernel(
     SurfacePatchBox const* b,
     SurfacePatchBox const* nodes,
     Scalar upper,
-    uint64_t* counts,
-    Scalar* lowerValues,
-    uint64_t const* offsets,
-    SurfacePatchPair* pairs,
-    PatchPairDistanceBounds* bounds,
-    uint64_t pageBegin,
-    uint64_t pageEnd,
-    Scalar inheritedLower,
-    LocalCandidateCoverage local = {},
-    size_t outputBegin = 0) {
+    InitialPairOutput output) {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= size_t(countA)) {
-        return;
-    }
-    // Prefix offsets also define an implicit candidate list. Only triangles
-    // intersecting this page traverse B; no full candidate array is allocated.
-    if (pairs && (offsets[i + 1] <= pageBegin || offsets[i] >= pageEnd)) {
+    if (i >= size_t(countA) || !output.intersects(i)) {
         return;
     }
     auto box = a[i];
-    int localA = local.count == 0 ? 0 : (local.triangles ? int(i) : triangleLeaf(int(i), countA, local.firstLeafA));
     uint64_t count = 0;
     Scalar lower = upper;
     int node = 1;
@@ -416,34 +330,18 @@ static __global__ void initialPairsKernel(
             continue;
         }
         auto range = leafRange(node - firstLeaf, firstLeaf, countB);
-        if (!local.triangles && localContains(local, localA, node)) {
-            node = nextSubtree(node);
-            continue;
-        }
         for (int j = range.x; j < range.y; ++j) {
-            if (local.triangles && localContains(local, localA, j)) {
-                continue;
-            }
-            Scalar distance = certifiedPairLower(int(i), j, a, b, local);
+            Scalar distance = boxDistanceLower(box, b[j]);
             if (distance >= upper) {
                 continue;
             }
             lower = ::fmin(lower, distance);
-            uint64_t candidate = pairs ? offsets[i] + count : 0;
-            if (pairs && candidate >= pageBegin && candidate < pageEnd) {
-                size_t write = outputBegin + static_cast<size_t>(candidate - pageBegin);
-                emitInitialPair(int(i), j, distance, inheritedLower, write, pairs, bounds);
-            }
+            output.emit(i, count, int(i), j, distance);
             ++count;
         }
         node = nextSubtree(node);
     }
-    if (counts) {
-        counts[i] = count;
-    }
-    if (lowerValues) {
-        lowerValues[i] = lower;
-    }
+    output.finish(i, count, lower);
 }
 
 static size_t initializationStorageBytes(int countA, int countB, int localCount = 0) {

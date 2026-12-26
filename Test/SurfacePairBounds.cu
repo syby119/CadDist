@@ -911,17 +911,21 @@ static void globalQueryTest(std::vector<TestPatch> const& patches) {
     requireConverged(nonconvex, global);
     checkGlobalWitness(nonconvex, arch.data(), point.data());
     {
-        // Empty Local output must retain curved and nonconvex domains, whose
-        // nearest points cannot be certified from just the chord triangles.
-        auto auditedOptions = options;
-        auditedOptions.useLocalCandidates = true;
-        auto auditedBowl = reuseQuery(bowlA.data(), bowlB.data(), auditedOptions);
-        requireConverged(auditedBowl, 1);
-        checkGlobalWitness(auditedBowl, bowlA.data(), bowlB.data());
-        auto auditedArch = reuseQuery(arch.data(), point.data(), auditedOptions);
-        requireConverged(auditedArch, global);
-        require(auditedArch.recoveredPairCount > 0, "Chord screening incorrectly discarded a curved, nonconvex domain");
-        checkGlobalWitness(auditedArch, arch.data(), point.data());
+        // A loose OBB floor must leave the curved, nonconvex region available for refinement.
+        uint64_t key = (uint64_t(1) << 32) | 1;
+        gpu::Buffer<uint64_t> keys(1);
+        gpu::Buffer<float> lower2(4);
+        CHECK_CUDA(cudaMemcpy(keys.data(), &key, sizeof(key), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemset(lower2.data(), 0, 4 * sizeof(float)));
+        auto covered = options;
+        covered.candidates = LocalCandidateView{keys.data(), 1, lower2.data()};
+        auto coveredBowl = reuseQuery(bowlA.data(), bowlB.data(), covered);
+        requireConverged(coveredBowl, 1);
+        checkGlobalWitness(coveredBowl, bowlA.data(), bowlB.data());
+        auto coveredArch = reuseQuery(arch.data(), point.data(), covered);
+        requireConverged(coveredArch, global);
+        require(coveredArch.reusedLocalPairCount == 1, "Chord screening discarded a nonconvex domain");
+        checkGlobalWitness(coveredArch, arch.data(), point.data());
     }
     // Loose but valid derivative bounds make the greedy BVH seed choose the
     // far decoy. An unsampled triangle in an odd-sized hierarchy is closer.
@@ -976,133 +980,55 @@ static void globalQueryTest(std::vector<TestPatch> const& patches) {
             "Verified zero-distance seed did not establish the nonnegative global minimum");
     }
     {
-        // Reuse Local's narrow-phase pairs, rather than sampling unrelated BVH
-        // partners. Tiny pages exercise pruning with each newly improved U.
-        std::array<int2, 5> shortlist{{{0, 4}, {0, 1}, {-1, -1}, {0, 99}, {0, 2}}};
-        gpu::Buffer<int2> deviceShortlist(shortlist.size());
-        CHECK_CUDA(cudaMemcpy(deviceShortlist.data(), shortlist.data(), sizeof(shortlist), cudaMemcpyHostToDevice));
-        auto seededOptions = options;
-        seededOptions.initialGuess = {0, 0, 0, {0, 0}, {0, 0}}; // feasible but loose U=10
-        seededOptions.localSeedPairs = deviceShortlist.data();
-        seededOptions.localSeedPairCount = static_cast<int>(shortlist.size());
-        seededOptions.queueCapacity = 1;
-        gpu::Stream stream(gpu::Stream::Flags::NonBlocking);
-        auto refinedSeed = reuseQuery(source.data(), target.data(), seededOptions, stream.get());
-        requireConverged(refinedSeed, 1);
-        require(
-            refinedSeed.initialGuessDistance == 10 && refinedSeed.initialUpperBound == 1 &&
-                refinedSeed.localSeedPairCount == 3 && refinedSeed.localSeedPrunedCount == 2 &&
-                refinedSeed.localSeedEvaluatedCount == 1 && refinedSeed.initialPairCount == 1 &&
-                refinedSeed.peakResidentPairCount <= 1,
-            "Local shortlist was not pruned with the feasible, updated upper bound");
-        checkGlobalWitness(refinedSeed, source.data(), target.data());
-
-        // A shortlist establishes an upper bound, never full-model coverage.
-        // Omitting the true nearest pair must still allow Global to find it.
-        int2 decoyOnly{0, 0};
-        CHECK_CUDA(cudaMemcpy(deviceShortlist.data(), &decoyOnly, sizeof(decoyOnly), cudaMemcpyHostToDevice));
-        seededOptions.localSeedPairCount = 1;
-        auto covered = reuseQuery(source.data(), target.data(), seededOptions);
-        requireConverged(covered, 1);
-        require(
-            covered.initialUpperBound == 10 && covered.initialPairCount == hidden.initialPairCount &&
-                covered.closest.triangleB == 1,
-            "Local shortlist incorrectly replaced full Global candidate coverage");
-
-        // With no point proposal, a valid shortlist seeds the query directly;
-        // the old greedy seed would instead select the distant decoy at 10.
-        int2 pairAtFour{0, 2};
-        CHECK_CUDA(cudaMemcpy(deviceShortlist.data(), &pairAtFour, sizeof(pairAtFour), cudaMemcpyHostToDevice));
-        seededOptions.initialGuess = {};
-        auto pairSeed = reuseQuery(source.data(), target.data(), seededOptions);
-        requireConverged(pairSeed, 1);
-        require(
-            !pairSeed.initialGuessAccepted && pairSeed.initialUpperBound == 4 && pairSeed.localSeedEvaluatedCount == 1,
-            "A Local shortlist unexpectedly invoked greedy BVH seeding");
-    }
-    {
-        // Local deliberately omits the true nearest pair. The complement audit
-        // must recover it; a Local rejection is never accepted as a proof.
-        auto coveredOptions = options;
-        coveredOptions.initialGuess = {0, 0, 0, {0, 0}, {0, 0}}; // U=10
-        coveredOptions.useLocalCandidates = true;
-        coveredOptions.queueCapacity = 1;
-        gpu::Buffer<uint64_t> keys(4);
-        uint64_t key = (uint64_t(1) << 32) | 5; // B leaf 5 contains only triangle 2, at distance 4.
-        CHECK_CUDA(cudaMemcpy(keys.data(), &key, sizeof(key), cudaMemcpyHostToDevice));
-        coveredOptions.localCandidateKeys = keys.data();
-        coveredOptions.localCandidateCount = 1;
-        gpu::Stream stream(gpu::Stream::Flags::NonBlocking);
-        auto recovered = reuseQuery(source.data(), target.data(), coveredOptions, stream.get());
-        requireConverged(recovered, 1);
-        require(
-            recovered.localInputPairCount == 1 && recovered.reusedLocalPairCount == 1 &&
-                recovered.recoveredPairCount == 3 && recovered.initialPairCount == 4 &&
-                recovered.certifiedExcludedPairCount == 1 && recovered.closest.triangleB == 1 &&
-                recovered.peakResidentPairCount <= 1,
-            "Global trusted an unsafe Local exclusion or lost direct Local input");
-        checkGlobalWitness(recovered, source.data(), target.data());
-
-        // Unsorted, repeated and invalid keys must still define disjoint,
-        // complete coverage. Capacity 2 makes a page cross the Local/audit join.
-        std::array<uint64_t, 4> repeated{
-            {key, (uint64_t(1) << 32) | 4, (uint64_t(1) << 32) | 4, (uint64_t(99) << 32) | 99}
-        };
-        CHECK_CUDA(cudaMemcpy(keys.data(), repeated.data(), sizeof(repeated), cudaMemcpyHostToDevice));
-        coveredOptions.localCandidateCount = 4;
-        coveredOptions.queueCapacity = 2;
-        auto joined = reuseQuery(source.data(), target.data(), coveredOptions);
-        requireConverged(joined, 1);
-        require(
-            joined.localInputPairCount == 3 && joined.reusedLocalPairCount == 3 && joined.recoveredPairCount == 1 &&
-                joined.initialPairCount == 4 && joined.certifiedExcludedPairCount + joined.initialPairCount == 5,
-            "Local/audit page join duplicated, dropped or misclassified regions");
-
-        coveredOptions.localCandidateCount = 0;
-        auto empty = reuseQuery(source.data(), target.data(), coveredOptions);
+        // A present but empty frontier already excludes every pair. Without
+        // a frontier the same workspace must rebuild coverage from scratch.
+        auto emptyOptions = options;
+        emptyOptions.initialGuess = {0, 0, 1, {0, 0}, {0, 0}};
+        emptyOptions.candidates = LocalCandidateView{};
+        auto empty = reuseQuery(source.data(), target.data(), emptyOptions);
         requireConverged(empty, 1);
         require(
-            empty.localInputPairCount == 0 && empty.reusedLocalPairCount == 0 && empty.recoveredPairCount == 4,
-            "Empty Local candidates were incorrectly treated as complete exclusion");
-
-        // The alternate gathered representation carries individual triangles.
-        key = 2;
-        CHECK_CUDA(cudaMemcpy(keys.data(), &key, sizeof(key), cudaMemcpyHostToDevice));
-        coveredOptions.localCandidateCount = 1;
-        coveredOptions.localCandidatesAreTriangles = true;
-        auto gathered = reuseQuery(source.data(), target.data(), coveredOptions);
-        requireConverged(gathered, 1);
+            empty.localPruningInherited && empty.inheritedExcludedPairCount == 5 && empty.initialPairCount == 0,
+            "Empty frontier was treated as failed candidate generation");
+        emptyOptions.candidates.reset();
+        auto fallback = reuseQuery(source.data(), target.data(), emptyOptions);
+        requireConverged(fallback, 1);
         require(
-            gathered.localInputPairCount == 1 && gathered.reusedLocalPairCount == 1 && gathered.recoveredPairCount == 3,
-            "Gathered Local triangle pairs did not retain complete Global coverage");
+            !fallback.localPruningInherited && fallback.initialPairCount > 0,
+            "Missing frontier reused exclusions from an earlier query");
+
+        emptyOptions.candidates = LocalCandidateView{nullptr, 1, nullptr};
+        bool rejected = false;
+        try {
+            reuseQuery(source.data(), target.data(), emptyOptions);
+        }
+        catch (std::invalid_argument const&) {
+            rejected = true;
+        }
+        require(rejected, "Incomplete candidate storage was accepted");
     }
     {
-        // OBB lower bounds stay aligned with unsorted Local triangle keys.
-        // The decoy's loose curvature box cannot prune it, but cached OBB
-        // distance 10 certifies exclusion at the final feasible upper U=10.
-        std::array<uint64_t, 5> keys{{4, 0, 1, 3, 2}};
-        std::array<float, 5> lower2{{144, 100, 1, 64, 16}};
+        // B has five triangles under four leaves. Only its first leaf has
+        // two triangles, in slots 0 and 2. Deliberately permute leaf order.
+        constexpr uint64_t a = uint64_t(1) << 32;
+        std::array<uint64_t, 4> keys{{a | 7, a | 4, a | 6, a | 5}};
+        std::array<float, 16> lower2{{144, -1, -1, -1, 100, -1, 1, -1, 64, -1, -1, -1, 16, -1, -1, -1}};
         gpu::Buffer<uint64_t> deviceKeys(keys.size());
         gpu::Buffer<float> deviceLower(lower2.size());
         CHECK_CUDA(cudaMemcpy(deviceKeys.data(), keys.data(), sizeof(keys), cudaMemcpyHostToDevice));
         CHECK_CUDA(cudaMemcpy(deviceLower.data(), lower2.data(), sizeof(lower2), cudaMemcpyHostToDevice));
         auto inherited = options;
         inherited.initialGuess = {0, 0, 0, {0, 0}, {0, 0}};
-        inherited.useLocalCandidates = true;
-        inherited.inheritLocalPruning = true;
-        inherited.localCandidateKeys = deviceKeys.data();
-        inherited.localCandidateLower2 = deviceLower.data();
-        inherited.localCandidateCount = 5;
-        inherited.localCandidatesAreTriangles = true;
+        inherited.candidates = LocalCandidateView{deviceKeys.data(), int(keys.size()), deviceLower.data()};
         inherited.queueCapacity = 1;
         gpu::Stream stream(gpu::Stream::Flags::NonBlocking);
         auto filtered = reuseQuery(source.data(), target.data(), inherited, stream.get());
         requireConverged(filtered, 1);
         require(
             filtered.localInputPairCount == 5 && filtered.initialPairCount == 3 && filtered.reusedLocalPairCount == 3 &&
-                filtered.recoveredPairCount == 0 && filtered.localPruningInherited && !filtered.localCoverageVerified &&
-                filtered.inheritedExcludedPairCount == 2,
-            "Final Local upper did not filter cached OBB bounds or triggered complement recovery");
+                filtered.peakResidentPairCount <= 1 && filtered.localPruningInherited &&
+                !filtered.localCoverageVerified && filtered.inheritedExcludedPairCount == 2,
+            "Cached OBB bounds lost their leaf slots or the page exceeded capacity");
         checkGlobalWitness(filtered, source.data(), target.data());
     }
     {
@@ -1530,9 +1456,9 @@ static void modelRelativeToleranceTest(std::vector<TestPatch> const& patches) {
     AlignedBox roots[]{{{0, 0, 0}, {3, 4, 0}}, {{0, 0, 3}, {1, 1, 3}}};
     gpu::Buffer<AlignedBox> deviceRoots(2);
     gpu::Buffer<uint64_t> key(1);
-    gpu::Buffer<float> lower2(1);
-    uint64_t pairKey = 0;
-    float pairLower2 = 0;
+    gpu::Buffer<float> lower2(4);
+    uint64_t pairKey = (uint64_t(1) << 32) | 1;
+    float pairLower2[4] = {0, -1, -1, -1};
     gpu::Stream stream(gpu::Stream::Flags::NonBlocking);
     CHECK_CUDA(cudaMemcpyAsync(deviceRoots.data(), roots, sizeof(roots), cudaMemcpyHostToDevice, stream.get()));
     CHECK_CUDA(cudaMemcpyAsync(key.data(), &pairKey, sizeof(pairKey), cudaMemcpyHostToDevice, stream.get()));
@@ -1543,11 +1469,9 @@ static void modelRelativeToleranceTest(std::vector<TestPatch> const& patches) {
     rooted.maxIterations = 0;
     for (int mode = 0; mode < 3; ++mode) {
         rooted.initialGuess = mode == 2 ? SurfaceDistanceWitness{} : SurfaceDistanceWitness{0, 0, 0, {0, 0}, {0, 0}};
-        rooted.useLocalCandidates = rooted.inheritLocalPruning = mode != 0;
-        rooted.localCandidatesAreTriangles = true;
-        rooted.localCandidateKeys = key.data();
-        rooted.localCandidateLower2 = lower2.data();
-        rooted.localCandidateCount = 1;
+        if (mode != 0) {
+            rooted.candidates = LocalCandidateView{key.data(), 1, lower2.data()};
+        }
         auto result = globalQuery(loose.data(), above.data(), rooted, stream.get());
         double expectedTolerance = 5 * double(rooted.relativeTolerance);
         require(

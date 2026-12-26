@@ -412,13 +412,10 @@ static void checkLocalBlockReduction() {
     mixedOptions.initialGuess = {
         0, result.witness.triangleA, result.witness.triangleB, result.witness.baryA, result.witness.baryB
     };
-    mixedOptions.localSeedPairs = interiorCandidates.shortlistPairs;
-    mixedOptions.localSeedPairCount = interiorCandidates.shortlistCount;
     auto seeded = refineDistanceBounds(interiorA, interiorB, mixedOptions);
     require(
         seeded.initialGuessAccepted && seeded.initialGuessDistance >= 3 && seeded.initialGuessDistance < 3.001 &&
-            seeded.localSeedPairCount > 0 && seeded.initialUpperBound <= seeded.initialGuessDistance &&
-            seeded.localSeedPrunedCount + seeded.localSeedEvaluatedCount == seeded.localSeedPairCount,
+            seeded.initialUpperBound == seeded.initialGuessDistance,
         "Global did not verify Local's interior witness with surface evaluation");
 
 #if CADDIST_USE_DOUBLE

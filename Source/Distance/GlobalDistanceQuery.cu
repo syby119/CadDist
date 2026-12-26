@@ -2,6 +2,7 @@
 #include "GlobalDistanceKernels.cuh"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -33,8 +34,7 @@ validateGlobalDistanceInput(ModelData const& modelA, ModelData const& modelB, Gl
         !modelA.triangleToSurface || !modelA.secondDerivativeBounds || !modelA.surfaces || !modelB.uvs ||
         !modelB.triangleToSurface || !modelB.secondDerivativeBounds || !modelB.surfaces ||
         !std::isfinite(options.relativeTolerance) || options.relativeTolerance < 0 || options.queueCapacity <= 0 ||
-        options.maxIterations < 0 || options.maxSplitsPerIteration < 0 || options.fwIterations < 0 ||
-        options.localSeedPairCount < 0 || (options.localSeedPairCount > 0 && !options.localSeedPairs)) {
+        options.maxIterations < 0 || options.maxSplitsPerIteration < 0 || options.fwIterations < 0) {
         throw std::invalid_argument("Invalid global distance query input or options");
     }
 
@@ -42,15 +42,24 @@ validateGlobalDistanceInput(ModelData const& modelA, ModelData const& modelB, Gl
         throw std::invalid_argument("Supply both original model BVH roots or neither");
     }
 
-    if (options.localCandidateCount < 0 || options.localCandidateCount == std::numeric_limits<int>::max() ||
-        (options.useLocalCandidates && options.localCandidateCount > 0 && !options.localCandidateKeys)) {
-        throw std::invalid_argument("Invalid Local candidate coverage input");
+    if (auto const& view = options.candidates) {
+        if (view->leafPairCount < 0 || view->leafPairCount == std::numeric_limits<int>::max() ||
+            (view->leafPairCount > 0 && (!view->leafPairKeys || !view->patchLowerBoundsSquared))) {
+            throw std::invalid_argument("Incomplete Mix candidate frontier");
+        }
     }
+}
 
-    if (options.inheritLocalPruning &&
-        (!options.useLocalCandidates || (options.localCandidateCount > 0 && !options.localCandidateLower2))) {
-        throw std::invalid_argument("Missing cached Local OBB bounds");
-    }
+static int firstHeapLeaf(int triangles) {
+    return int(std::bit_floor(unsigned(triangles)));
+}
+
+void GlobalDistanceWorkspace::reserveInitialGroups(int groups) {
+    // The trailing zero makes the final exclusive-scan offset the total pair count.
+    size_t slots = size_t(groups) + 1;
+    m_initialPairCountsBuffer.reallocate(std::max(m_initialPairCountsBuffer.size(), slots));
+    m_initialPairOffsetsBuffer.reallocate(std::max(m_initialPairOffsetsBuffer.size(), slots));
+    m_initialLowerBoundsBuffer.reallocate(std::max<size_t>(m_initialLowerBoundsBuffer.size(), groups));
 }
 
 void GlobalDistanceWorkspace::reserve(int trianglesA, int trianglesB, int queueCapacity, int localCandidates) {
@@ -65,18 +74,11 @@ void GlobalDistanceWorkspace::reserve(int trianglesA, int trianglesB, int queueC
     m_patchBoxesBBuffer.reallocate(std::max<size_t>(m_patchBoxesBBuffer.size(), trianglesB));
 
     // Each B-hierarchy leaf contains one or two consecutive base patches.
-    int firstLeaf = 1;
-    while (firstLeaf <= trianglesB / 2) {
-        firstLeaf *= 2;
-    }
+    int firstLeaf = firstHeapLeaf(trianglesB);
     m_hierarchyNodesBBuffer.reallocate(std::max<size_t>(m_hierarchyNodesBBuffer.size(), 2 * size_t(firstLeaf)));
 
     m_patchGeometryABuffer.reallocate(std::max<size_t>(m_patchGeometryABuffer.size(), trianglesA));
     m_patchGeometryBBuffer.reallocate(std::max<size_t>(m_patchGeometryBBuffer.size(), trianglesB));
-
-    m_localCandidateKeysBuffer.reallocate(std::max<size_t>(m_localCandidateKeysBuffer.size(), localCandidates));
-    m_localCandidateOffsetsBuffer.reallocate(
-        std::max<size_t>(m_localCandidateOffsetsBuffer.size(), size_t(localCandidates) + 1));
 
     for (int i = 0; i < 2; ++i) {
         m_patchPairsBuffer[i].reallocate(std::max<size_t>(m_patchPairsBuffer[i].size(), queueCapacity));
@@ -86,22 +88,11 @@ void GlobalDistanceWorkspace::reserve(int trianglesA, int trianglesB, int queueC
     m_validationCodesBuffer.reallocate(
         std::max<size_t>(m_validationCodesBuffer.size(), 2 * (size_t(trianglesA) + trianglesB)));
 
-    // Local expansion and full-domain enumeration share counts and lower-bound scratch.
-    m_initialPairCountsBuffer.reallocate(
-        std::max<size_t>(m_initialPairCountsBuffer.size(), size_t(std::max(trianglesA, localCandidates)) + 1));
-    m_initialPairOffsetsBuffer.reallocate(std::max<size_t>(m_initialPairOffsetsBuffer.size(), size_t(trianglesA) + 1));
-    m_initialLowerBoundsBuffer.reallocate(
-        std::max<size_t>(m_initialLowerBoundsBuffer.size(), std::max(trianglesA, localCandidates)));
+    reserveInitialGroups(std::max(trianglesA, localCandidates));
 
     // Sequential CUB operations share one allocation sized for the largest requirement.
     size_t bytes = std::max(
         initializationStorageBytes(trianglesA, trianglesB, localCandidates), patchPairQueueStorageBytes(queueCapacity));
-    if (localCandidates > 0) {
-        size_t sortBytes = 0;
-        uint64_t* keys = nullptr;
-        CHECK_CUDA(cub::DeviceRadixSort::SortKeys(nullptr, sortBytes, keys, keys, localCandidates, 0, 64));
-        bytes = std::max(bytes, sortBytes);
-    }
     m_cubScratchBuffer.reallocate(std::max<size_t>(m_cubScratchBuffer.size(), bytes));
 
     // The four-element minimum also serves the tiny-queue subdivision fallback.
@@ -120,8 +111,9 @@ GlobalDistanceSearch::GlobalDistanceSearch(
     , m_options(options)
     , m_stream(stream)
     , m_workspace(workspace)
-    , m_localCandidateCount(options.useLocalCandidates ? options.localCandidateCount : 0)
-    , m_queueCapacity(options.adaptiveQueueCapacity ? std::min(options.queueCapacity, 262144) : options.queueCapacity) {
+    , m_groupCount(options.candidates ? options.candidates->leafPairCount : modelA.triangleCount)
+    , m_queueCapacity(options.adaptiveQueueCapacity ? std::min(options.queueCapacity, 262144) : options.queueCapacity)
+    , m_firstLeafB(firstHeapLeaf(modelB.triangleCount)) {
     m_result.queueCapacity = m_queueCapacity;
 }
 
@@ -165,23 +157,8 @@ bool GlobalDistanceSearch::initializeGeometry() {
 
     int codeCount = m_modelA.triangleCount + m_modelB.triangleCount;
     m_storageBytes = std::max(
-        initializationStorageBytes(m_modelA.triangleCount, m_modelB.triangleCount, m_localCandidateCount),
+        initializationStorageBytes(m_modelA.triangleCount, m_modelB.triangleCount, m_groupCount),
         patchPairQueueStorageBytes(m_queueCapacity));
-    if (m_localCandidateCount > 0 && !m_options.inheritLocalPruning) {
-        size_t sortBytes = 0;
-        CHECK_CUDA(
-            cub::DeviceRadixSort::SortKeys(
-                nullptr,
-                sortBytes,
-                m_options.localCandidateKeys,
-                m_sortedLocalKeys,
-                m_localCandidateCount,
-                0,
-                64,
-                m_stream));
-        m_storageBytes = std::max(m_storageBytes, sortBytes);
-    }
-
     // Search borrows pointers; the workspace retains ownership and capacity across queries.
     m_workspace.m_cubScratchBuffer.reallocate(std::max<size_t>(m_workspace.m_cubScratchBuffer.size(), m_storageBytes));
     m_storage = m_workspace.m_cubScratchBuffer.data();
@@ -200,7 +177,7 @@ bool GlobalDistanceSearch::initializeGeometry() {
     m_modelErrors = m_workspace.m_modelErrors.data();
 
     // Retain evaluated root-patch vertices and deviations for the initial Local-candidate scan.
-    if (m_options.useLocalCandidates) {
+    if (m_options.candidates) {
         m_workspace.m_patchGeometryABuffer.reallocate(
             std::max<size_t>(m_workspace.m_patchGeometryABuffer.size(), m_modelA.triangleCount));
         m_geometryA = m_workspace.m_patchGeometryABuffer.data();
@@ -223,10 +200,6 @@ bool GlobalDistanceSearch::initializeGeometry() {
         cub::DeviceReduce::Sum(m_storage, tempBytes, m_modelCodes + codeCount, m_modelErrors + 1, codeCount, m_stream));
     CHECK_CUDA(cudaMemcpyAsync(
         m_feedback->modelErrors, m_modelErrors, sizeof(m_feedback->modelErrors), cudaMemcpyDeviceToHost, m_stream));
-
-    while (m_firstLeafB <= m_modelB.triangleCount / 2) {
-        m_firstLeafB *= 2;
-    }
 
     // Slots 1 and 2 hold D and tau here. Slot 0 is reserved for initial lower-bound reduction.
     m_coarseBounds = m_workspace.m_coarseBounds.data();
@@ -281,37 +254,6 @@ bool GlobalDistanceSearch::initializeGeometry() {
 
 // Reevaluate the Local proposal or build a greedy feasible witness. Seed lower bounds never cover the model.
 bool GlobalDistanceSearch::initializeUpperBound() {
-    size_t tempBytes = m_storageBytes;
-
-    // The inherited-pruning path borrows Local's sorted coverage keys without copying them.
-    m_localCoverage.count = m_localCandidateCount;
-    m_localCoverage.triangles = m_options.localCandidatesAreTriangles;
-    m_localCoverage.lower2 = m_options.inheritLocalPruning ? m_options.localCandidateLower2 : nullptr;
-    while (m_localCoverage.firstLeafA <= m_modelA.triangleCount / 2) {
-        m_localCoverage.firstLeafA *= 2;
-    }
-
-    if (m_options.inheritLocalPruning) {
-        m_localCoverage.keys = m_options.localCandidateKeys;
-    }
-    else if (m_localCandidateCount > 0) {
-        m_workspace.m_localCandidateKeysBuffer.reallocate(
-            std::max<size_t>(m_workspace.m_localCandidateKeysBuffer.size(), m_localCandidateCount));
-        m_sortedLocalKeys = m_workspace.m_localCandidateKeysBuffer.data();
-        tempBytes = m_storageBytes;
-        CHECK_CUDA(
-            cub::DeviceRadixSort::SortKeys(
-                m_storage,
-                tempBytes,
-                m_options.localCandidateKeys,
-                m_sortedLocalKeys,
-                m_localCandidateCount,
-                0,
-                64,
-                m_stream));
-        m_localCoverage.keys = m_sortedLocalKeys;
-    }
-
     m_deviceState = m_workspace.m_queueState.data();
     auto& state = m_feedback->state;
     CHECK_CUDA(cudaMemcpyAsync(m_deviceState, &state, sizeof(state), cudaMemcpyHostToDevice, m_stream));
@@ -325,97 +267,9 @@ bool GlobalDistanceSearch::initializeUpperBound() {
 
         m_result.initialGuessAccepted = std::isfinite(state.best.distance);
         m_result.initialGuessDistance = state.best.distance;
-        if (m_result.initialGuessAccepted && state.best.distance == 0) {
-            m_result.closest = state.best;
-            m_result.initialUpperBound = 0;
-            if (m_options.useLocalCandidates) {
-                m_result.localCoverageVerified = true;
-                m_result.certifiedExcludedPairCount = uint64_t(m_modelA.triangleCount) * m_modelB.triangleCount;
-            }
-            m_result.status = DistanceStatus::Converged;
-            return false;
-        }
     }
 
-    // Optional seeds improve U; complete search coverage is established separately below.
-    if (m_options.localSeedPairCount > 0) {
-        int capacity = std::min(m_options.localSeedPairCount, m_queueCapacity);
-        reserveResidentQueues(capacity);
-        m_localSeedCounts = m_workspace.m_localSeedCounts.data();
-
-        for (int64_t begin = 0; begin < m_options.localSeedPairCount; begin += capacity) {
-            int count = static_cast<int>(std::min<int64_t>(capacity, m_options.localSeedPairCount - begin));
-            CHECK_CUDA(cudaMemsetAsync(m_localSeedCounts, 0, sizeof(m_feedback->localSeedCounts), m_stream));
-            selectLocalSeedPairsKernel<<<divUp(count, 128), 128, 0, m_stream>>>(
-                count,
-                m_options.localSeedPairs + begin,
-                m_modelA.triangleCount,
-                m_modelB.triangleCount,
-                m_boxesA,
-                m_boxesB,
-                state.best.distance,
-                m_pairs[0],
-                m_localSeedCounts);
-
-            CHECK_CUDA(cudaMemcpyAsync(
-                m_feedback->localSeedCounts,
-                m_localSeedCounts,
-                sizeof(m_feedback->localSeedCounts),
-                cudaMemcpyDeviceToHost,
-                m_stream));
-            CHECK_CUDA(cudaStreamSynchronize(m_stream));
-
-            m_result.localSeedPairCount += m_feedback->localSeedCounts[0];
-            m_result.localSeedPrunedCount += m_feedback->localSeedCounts[1];
-            int selected = m_feedback->localSeedCounts[2];
-            m_result.localSeedEvaluatedCount += selected;
-            m_result.peakResidentPairCount = std::max(m_result.peakResidentPairCount, selected);
-            if (selected == 0) {
-                continue;
-            }
-
-            evaluatePatchPairDistanceBounds(
-                selected,
-                m_pairs[0],
-                m_modelA,
-                m_modelB,
-                m_bounds[0],
-                m_options.fwIterations,
-                m_stream,
-                false,
-                state.best.distance);
-
-            preparePatchPairQueue(
-                selected,
-                selected,
-                m_pairs[0],
-                m_bounds[0],
-                m_pairs[1],
-                m_bounds[1],
-                m_deviceState,
-                m_storage,
-                m_storageBytes,
-                0,
-                m_stream);
-
-            CHECK_CUDA(cudaMemcpyAsync(&state, m_deviceState, sizeof(state), cudaMemcpyDeviceToHost, m_stream));
-            CHECK_CUDA(cudaStreamSynchronize(m_stream));
-
-            // These sampled regions establish only feasible upper bounds.
-            // Their precision failures cannot invalidate a separate Local
-            // witness or stand in for validation of the full proof queue.
-            auto best = state.best;
-            state = PatchPairQueueState{};
-            state.best = best;
-            CHECK_CUDA(cudaMemcpyAsync(m_deviceState, &state, sizeof(state), cudaMemcpyHostToDevice, m_stream));
-
-            if (state.best.distance == 0) {
-                break;
-            }
-        }
-    }
-
-    // Standalone Global queries can obtain a feasible incumbent from greedy hierarchy seeds.
+    // A missing or invalid proposal still needs a feasible upper bound.
     if (!std::isfinite(state.best.distance)) {
         buildTargetHierarchy();
         int seedCount = std::min(m_modelA.triangleCount, m_queueCapacity);
@@ -483,7 +337,7 @@ bool GlobalDistanceSearch::initializeUpperBound() {
 
     // Seed-region lower bounds do not cover the model and are never used.
     if (m_result.closest.distance == 0) {
-        if (m_options.useLocalCandidates) {
+        if (m_options.candidates) {
             m_result.localCoverageVerified = true;
             m_result.certifiedExcludedPairCount = uint64_t(m_modelA.triangleCount) * m_modelB.triangleCount;
         }
@@ -496,142 +350,48 @@ bool GlobalDistanceSearch::initializeUpperBound() {
 
 // Count a complete search domain and retain immutable prefix scans for bounded initial-page generation.
 bool GlobalDistanceSearch::enumerateInitialPairs() {
-    size_t tempBytes = m_storageBytes;
-
-    // Counts and regional minima are scratch; retain separate Local and fallback prefix arrays.
-    m_workspace.m_initialPairCountsBuffer.reallocate(
-        std::max<size_t>(
-            m_workspace.m_initialPairCountsBuffer.size(),
-            size_t(std::max(m_modelA.triangleCount, m_localCandidateCount)) + 1));
-    m_pairCounts = m_workspace.m_initialPairCountsBuffer.data();
-
-    m_workspace.m_initialPairOffsetsBuffer.reallocate(
-        std::max<size_t>(m_workspace.m_initialPairOffsetsBuffer.size(), size_t(m_modelA.triangleCount) + 1));
-    m_pairOffsets = m_workspace.m_initialPairOffsetsBuffer.data();
-
-    m_workspace.m_initialLowerBoundsBuffer.reallocate(
-        std::max<size_t>(
-            m_workspace.m_initialLowerBoundsBuffer.size(), std::max(m_modelA.triangleCount, m_localCandidateCount)));
-    m_regionLowerBounds = m_workspace.m_initialLowerBoundsBuffer.data();
-
-    m_feedback->localCandidateLower = m_result.closest.distance;
-
-    // Expand Local keys into actual patch pairs, then scan counts to define immutable page offsets.
-    if (m_localCandidateCount > 0) {
-        m_workspace.m_localCandidateOffsetsBuffer.reallocate(
-            std::max<size_t>(m_workspace.m_localCandidateOffsetsBuffer.size(), size_t(m_localCandidateCount) + 1));
-        m_localOffsets = m_workspace.m_localCandidateOffsetsBuffer.data();
-        m_localRawCount = m_workspace.m_localRawCount.data();
-
-        CHECK_CUDA(cudaMemsetAsync(m_localRawCount, 0, sizeof(uint64_t), m_stream));
-        CHECK_CUDA(cudaMemsetAsync(m_pairCounts + m_localCandidateCount, 0, sizeof(uint64_t), m_stream));
-        localCandidatePairsKernel<<<divUp(m_localCandidateCount, 128), 128, 0, m_stream>>>(
-            m_modelA.triangleCount,
-            m_modelB.triangleCount,
-            m_firstLeafB,
-            m_boxesA,
-            m_boxesB,
-            m_localCoverage,
-            m_result.closest.distance,
-            m_pairCounts,
-            m_regionLowerBounds,
-            nullptr,
-            nullptr,
-            nullptr,
-            0,
-            0,
-            0,
-            0,
-            m_localRawCount);
-
-        tempBytes = m_storageBytes;
-        CHECK_CUDA(
-            cub::DeviceScan::ExclusiveSum(
-                m_storage, tempBytes, m_pairCounts, m_localOffsets, m_localCandidateCount + 1, m_stream));
-
-        // D is already on the host, so slot 1 can now hold the Local lower-bound reduction.
-        tempBytes = m_storageBytes;
-        CHECK_CUDA(
-            cub::DeviceReduce::Min(
-                m_storage, tempBytes, m_regionLowerBounds, m_coarseBounds + 1, m_localCandidateCount, m_stream));
-
-        CHECK_CUDA(cudaMemcpyAsync(
-            &m_feedback->localCandidateCount,
-            m_localOffsets + m_localCandidateCount,
-            sizeof(uint64_t),
-            cudaMemcpyDeviceToHost,
-            m_stream));
-        CHECK_CUDA(cudaMemcpyAsync(
-            &m_feedback->localInputPairCount, m_localRawCount, sizeof(uint64_t), cudaMemcpyDeviceToHost, m_stream));
-        CHECK_CUDA(cudaMemcpyAsync(
-            &m_feedback->localCandidateLower, m_coarseBounds + 1, sizeof(Scalar), cudaMemcpyDeviceToHost, m_stream));
-    }
-
-    if (m_options.inheritLocalPruning) {
-        // Local's exclusions are inherited; no complementary traversal is required.
-        m_feedback->lowerBound = m_result.closest.distance;
-    }
-    else {
-        // Independently recover every surviving pair outside the supplied Local coverage.
-        buildTargetHierarchy();
-        CHECK_CUDA(cudaMemsetAsync(m_pairCounts + m_modelA.triangleCount, 0, sizeof(uint64_t), m_stream));
-        initialPairsKernel<<<divUp(m_modelA.triangleCount, 128), 128, 0, m_stream>>>(
-            m_modelA.triangleCount,
-            m_modelB.triangleCount,
-            m_firstLeafB,
-            m_boxesA,
-            m_boxesB,
-            m_nodesB,
-            m_result.closest.distance,
-            m_pairCounts,
-            m_regionLowerBounds,
-            nullptr,
-            nullptr,
-            nullptr,
-            0,
-            std::numeric_limits<uint64_t>::max(),
-            0,
-            m_localCoverage);
-
-        tempBytes = m_storageBytes;
-        CHECK_CUDA(
-            cub::DeviceScan::ExclusiveSum(
-                m_storage, tempBytes, m_pairCounts, m_pairOffsets, m_modelA.triangleCount + 1, m_stream));
-
-        tempBytes = m_storageBytes;
-        CHECK_CUDA(
-            cub::DeviceReduce::Min(
-                m_storage, tempBytes, m_regionLowerBounds, m_coarseBounds, m_modelA.triangleCount, m_stream));
-
-        CHECK_CUDA(cudaMemcpyAsync(
-            &m_feedback->initialPairCount,
-            m_pairOffsets + m_modelA.triangleCount,
-            sizeof(uint64_t),
-            cudaMemcpyDeviceToHost,
-            m_stream));
-        CHECK_CUDA(
-            cudaMemcpyAsync(&m_feedback->lowerBound, m_coarseBounds, sizeof(Scalar), cudaMemcpyDeviceToHost, m_stream));
-    }
-
-    CHECK_CUDA(cudaStreamSynchronize(m_stream));
-
-    // Local candidates and the complementary traversal form disjoint parts of the initial cover.
-    m_result.initialPairCount = m_feedback->localCandidateCount + m_feedback->initialPairCount;
-    m_result.lowerBound = std::min(m_feedback->localCandidateLower, m_feedback->lowerBound);
-    if (m_options.useLocalCandidates) {
-        m_result.localInputPairCount = m_feedback->localInputPairCount;
-        m_result.reusedLocalPairCount = m_feedback->localCandidateCount;
-        m_result.recoveredPairCount = m_feedback->initialPairCount;
-        if (m_options.inheritLocalPruning) {
-            m_result.localPruningInherited = true;
-            m_result.inheritedExcludedPairCount =
-                uint64_t(m_modelA.triangleCount) * m_modelB.triangleCount - m_result.initialPairCount;
+    auto& workspace = m_workspace;
+    m_feedback->lowerBound = m_result.initialUpperBound;
+    if (m_groupCount > 0) {
+        workspace.reserveInitialGroups(m_groupCount);
+        auto* counts = workspace.m_initialPairCountsBuffer.data();
+        auto* offsets = workspace.m_initialPairOffsetsBuffer.data();
+        auto* lower = workspace.m_initialLowerBoundsBuffer.data();
+        auto* raw = workspace.m_localRawCount.data();
+        if (m_options.candidates) {
+            CHECK_CUDA(cudaMemsetAsync(raw, 0, sizeof(uint64_t), m_stream));
         }
         else {
-            m_result.certifiedExcludedPairCount =
-                uint64_t(m_modelA.triangleCount) * m_modelB.triangleCount - m_result.initialPairCount;
-            m_result.localCoverageVerified = true;
+            buildTargetHierarchy();
         }
+
+        CHECK_CUDA(cudaMemsetAsync(counts + m_groupCount, 0, sizeof(uint64_t), m_stream));
+        generateInitialPairs({counts, lower, raw});
+
+        size_t tempBytes = m_storageBytes;
+        CHECK_CUDA(cub::DeviceScan::ExclusiveSum(m_storage, tempBytes, counts, offsets, m_groupCount + 1, m_stream));
+        tempBytes = m_storageBytes;
+        CHECK_CUDA(cub::DeviceReduce::Min(m_storage, tempBytes, lower, m_coarseBounds, m_groupCount, m_stream));
+
+        CHECK_CUDA(cudaMemcpyAsync(
+            &m_feedback->initialPairCount, offsets + m_groupCount, sizeof(uint64_t), cudaMemcpyDeviceToHost, m_stream));
+        CHECK_CUDA(
+            cudaMemcpyAsync(&m_feedback->lowerBound, m_coarseBounds, sizeof(Scalar), cudaMemcpyDeviceToHost, m_stream));
+        if (m_options.candidates) {
+            CHECK_CUDA(cudaMemcpyAsync(
+                &m_feedback->localInputPairCount, raw, sizeof(uint64_t), cudaMemcpyDeviceToHost, m_stream));
+        }
+        CHECK_CUDA(cudaStreamSynchronize(m_stream));
+    }
+
+    m_result.initialPairCount = m_feedback->initialPairCount;
+    m_result.lowerBound = m_feedback->lowerBound;
+    if (m_options.candidates) {
+        m_result.localInputPairCount = m_feedback->localInputPairCount;
+        m_result.reusedLocalPairCount = m_result.initialPairCount;
+        m_result.localPruningInherited = true;
+        m_result.inheritedExcludedPairCount =
+            uint64_t(m_modelA.triangleCount) * m_modelB.triangleCount - m_result.initialPairCount;
     }
 
     // Decide whether the initial working capacity is sufficient before allocating full queues.
@@ -669,9 +429,6 @@ void GlobalDistanceSearch::prepareResidentQueue() {
 
     reserveResidentQueues(m_queueCapacity);
 
-    // The prefix scan is an implicit, immutable initial candidate list.
-    // Its enumeration must retain the seed U even after a batch improves U.
-    m_initialUpperBound = m_result.closest.distance;
     m_initialLowerBound = m_result.lowerBound;
 }
 
@@ -1101,7 +858,7 @@ bool GlobalDistanceSearch::certifyFromFeasibleUpper() {
     m_result.lowerBound = 0;
     m_result.activePairCount = 0;
     m_result.pendingPairCount = 0;
-    if (m_options.useLocalCandidates) {
+    if (m_options.candidates) {
         m_result.localCoverageVerified = true;
         if (m_result.closest.distance == 0) {
             m_result.certifiedExcludedPairCount =
@@ -1130,55 +887,44 @@ void GlobalDistanceSearch::buildTargetHierarchy() {
     }
 }
 
-void GlobalDistanceSearch::emitInitialPage(uint64_t begin, uint64_t end, Scalar inheritedLower) {
-    // The implicit list concatenates Local candidates and complementary traversal candidates.
-    uint64_t localEnd = std::min(end, m_feedback->localCandidateCount);
-    size_t localSize = localEnd > begin ? size_t(localEnd - begin) : 0;
-
-    if (localSize) {
-        localCandidatePairsKernel<<<divUp(m_localCandidateCount, 128), 128, 0, m_stream>>>(
+// Both passes must use the same upper bound. Improving it between pages would
+// change which pairs occupy the offsets recorded by the initial prefix scan.
+void GlobalDistanceSearch::generateInitialPairs(InitialPairOutput const& output) {
+    int blocks = divUp(m_groupCount, 128);
+    if (m_options.candidates) {
+        localCandidatePairsKernel<<<blocks, 128, 0, m_stream>>>(
             m_modelA.triangleCount,
             m_modelB.triangleCount,
+            firstHeapLeaf(m_modelA.triangleCount),
             m_firstLeafB,
             m_boxesA,
             m_boxesB,
-            m_localCoverage,
-            m_initialUpperBound,
-            nullptr,
-            nullptr,
-            m_localOffsets,
-            m_pairs[0],
-            m_bounds[0],
-            begin,
-            localEnd,
-            0,
-            inheritedLower,
-            nullptr);
+            *m_options.candidates,
+            m_result.initialUpperBound,
+            output);
     }
-
-    if (end > m_feedback->localCandidateCount) {
-        uint64_t fallbackBegin = std::max(begin, m_feedback->localCandidateCount) - m_feedback->localCandidateCount;
-        uint64_t fallbackEnd = end - m_feedback->localCandidateCount;
-
-        initialPairsKernel<<<divUp(m_modelA.triangleCount, 128), 128, 0, m_stream>>>(
+    else {
+        initialPairsKernel<<<blocks, 128, 0, m_stream>>>(
             m_modelA.triangleCount,
             m_modelB.triangleCount,
             m_firstLeafB,
             m_boxesA,
             m_boxesB,
             m_nodesB,
-            m_initialUpperBound,
-            nullptr,
-            nullptr,
-            m_pairOffsets,
-            m_pairs[0],
-            m_bounds[0],
-            fallbackBegin,
-            fallbackEnd,
-            inheritedLower,
-            m_localCoverage,
-            localSize);
+            m_result.initialUpperBound,
+            output);
     }
+}
+
+void GlobalDistanceSearch::emitInitialPage(uint64_t begin, uint64_t end, Scalar inheritedLower) {
+    InitialPairOutput output{};
+    output.offsets = m_workspace.m_initialPairOffsetsBuffer.data();
+    output.pairs = m_pairs[0];
+    output.bounds = m_bounds[0];
+    output.begin = begin;
+    output.end = end;
+    output.inheritedLower = inheritedLower;
+    generateInitialPairs(output);
 }
 
 bool GlobalDistanceSearch::regionMeetsTolerance(Scalar lower) {
@@ -1259,7 +1005,7 @@ void GlobalDistanceSearch::evaluateCurrentRegions(int budget, bool cachedRoot) {
     m_result.peakResidentPairCount = std::max(m_result.peakResidentPairCount, m_currentCount);
 
     // Cached geometry applies to initial root domains. Subdivided domains need their own surface evaluations.
-    if (m_options.useLocalCandidates && cachedRoot) {
+    if (m_options.candidates && cachedRoot) {
         evaluateCachedPatchPairBounds(m_currentCount, m_pairs[0], m_geometryA, m_geometryB, m_bounds[0], m_stream);
         return;
     }

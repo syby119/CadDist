@@ -247,14 +247,7 @@ MixResult DistanceQueryApp::runMix(MixOptions const& options) {
         // Only the parameter witness is needed here. Its XYZ positions and
         // distance are recomputed on the surfaces before accepting the upper bound.
         findLocalCandidates(m_modelA, m_modelB, local, {}, m_localCandidateCache.get(), m_localWorkspace.get(), false);
-        auto const candidates = m_localCandidateCache->view();
-
-        // Pass the complete broad-phase cover, including pairs skipped by local FW.
-        configured.useLocalCandidates = true;
-        configured.localCandidateKeys = candidates.leafPairKeys;
-        configured.localCandidateCount = candidates.leafPairCount;
-        configured.localCandidateLower2 = candidates.patchLowerBoundsSquared;
-        configured.inheritLocalPruning = m_modelA.bvs && m_modelB.bvs;
+        configured.candidates = m_localCandidateCache->view();
         auto const& witness = local.witness;
         if (witness.triangleA >= 0 && witness.triangleB >= 0) {
             configured.initialGuess = {0, witness.triangleA, witness.triangleB, witness.baryA, witness.baryB};

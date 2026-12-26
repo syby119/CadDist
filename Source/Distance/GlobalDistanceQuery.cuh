@@ -30,13 +30,8 @@ struct GlobalDistanceHostFeedback {
     // Maximum validation status and number of invalid patches.
     int modelErrors[2];
 
-    // Valid, box-pruned and selected Local seed records.
-    int localSeedCounts[3];
-
-    // Retained Local candidates, real input pairs and their lower envelope.
-    uint64_t localCandidateCount;
+    // Real patch pairs in the frontier before filtering with the verified upper bound.
     uint64_t localInputPairCount;
-    Scalar localCandidateLower;
 
     // Four-child fallback for logical queue capacities smaller than four.
     SurfacePatchPair children[4];
@@ -76,15 +71,8 @@ private:
     // Maximum validation status and invalid-patch count.
     gpu::Buffer<int, 2> m_modelErrors;
 
-    // Sorted Local coverage keys and offsets into their expanded patch pairs.
-    gpu::Buffer<uint64_t> m_localCandidateKeysBuffer;
-    gpu::Buffer<uint64_t> m_localCandidateOffsetsBuffer;
-
     // Real Local input pair count, before Global culling.
     gpu::Buffer<uint64_t, 1> m_localRawCount;
-
-    // Valid, box-pruned and selected Local seed counts.
-    gpu::Buffer<int, 3> m_localSeedCounts;
 
     // Counts and prefix offsets for initial candidate enumeration.
     gpu::Buffer<uint64_t> m_initialPairCountsBuffer;
@@ -127,13 +115,13 @@ private:
     gpu::Timer m_timer;
 
 private:
+    void reserveInitialGroups(int groups);
     friend class GlobalDistanceSearch;
 };
 
 // Synchronous query on stream; model arrays remain owned by the caller.
-// Triangle data must share one BVH order. The independent path does not use
-// saved mesh/OBB/BVH bounds for pruning. The inherited Local path additionally requires its
-// supplied OBB lower bounds and excluded-region coverage to be valid.
+// Both models and the optional candidate frontier must share BVH order.
+// A supplied frontier must cover every pair not excluded by a valid box bound.
 // Initialization builds Scalar-precision surface boxes, and a B hierarchy only
 // when greedy seeding, full coverage traversal or fallback scaling needs it.
 // It accounts for every base triangle pair (or inherits Local's coverage), and

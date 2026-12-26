@@ -6,23 +6,11 @@
 #include <cstdint>
 #include <limits>
 
-// Borrowed Local coverage used to enumerate initial pairs and, when requested, their complement.
-struct LocalCandidateCoverage {
-    // Sorted keys encode A/B triangle indices or BVH leaf indices in their high/low 32 bits.
-    uint64_t const* keys = nullptr;
-    int count = 0;
-
-    // A's first heap leaf, needed to map a base patch back to its Local leaf key.
-    int firstLeafA = 1;
-    bool triangles = false;
-
-    // Optional cached squared OBB bounds: one per triangle key or four per leaf-pair key.
-    float const* lower2 = nullptr;
-};
+struct InitialPairOutput;
 
 // Per-query host control. The workspace retains allocation capacity; this object
 // starts a fresh search and tracks its covering interval. Device and pinned storage
-// remain owned by the workspace or the caller's Local candidate cache.
+// remain owned by the workspace or the candidate workspace.
 class GlobalDistanceSearch {
 public:
     GlobalDistanceSearch(
@@ -51,16 +39,12 @@ private:
     // finish() has synchronized feedback; exceptional cleanup must still drain the stream.
     bool m_completed = false;
 
-    // Input key count and logical resident capacity, independent of retained buffer sizes.
-    int m_localCandidateCount;
+    // One group per surviving leaf pair or, on fallback, per triangle in A.
+    int m_groupCount;
     int m_queueCapacity;
+    int m_firstLeafB;
 
-    // Base-patch leaf mapping and complete Local coverage, separate from optional upper-bound seeds.
-    int m_firstLeafB = 1;
-    LocalCandidateCoverage m_localCoverage{};
-
-    // Frozen enumeration bounds: later improvements to U must not change initial page numbering.
-    Scalar m_initialUpperBound = 0;
+    // Frozen lower bound for pages that have yet to be generated.
     Scalar m_initialLowerBound = 0;
 
     // First ungenerated initial pair and number of pairs retained in host batches/pages.
@@ -98,21 +82,7 @@ private:
     int* m_modelCodes = nullptr;
     int* m_modelErrors = nullptr;
 
-    // Workspace copy of sorted Local keys, expansion offsets and pre-culling patch-pair count.
-    // Inherited pruning can borrow keys directly through m_localCoverage instead.
-    uint64_t* m_sortedLocalKeys = nullptr;
-    uint64_t* m_localOffsets = nullptr;
-    uint64_t* m_localRawCount = nullptr;
-
-    // Optional seed counters: valid, box-pruned and selected pairs.
-    int* m_localSeedCounts = nullptr;
-
-    // Shared enumeration counts/minima and retained fallback offsets; Local offsets remain separate.
-    uint64_t* m_pairCounts = nullptr;
-    uint64_t* m_pairOffsets = nullptr;
-    Scalar* m_regionLowerBounds = nullptr;
-
-    // Three scalars: fallback L, D (later reused for Local L), and absolute tolerance tau.
+    // Initial lower bound, model scale and absolute tolerance.
     Scalar* m_coarseBounds = nullptr;
 
     // Paired region/bound arrays: [0] input or next round; [1] compacted and sorted work.
@@ -153,6 +123,7 @@ private:
 
     // Initial geometry hierarchy and implicit candidate-page generation.
     void buildTargetHierarchy();
+    void generateInitialPairs(InitialPairOutput const& output);
     void emitInitialPage(uint64_t begin, uint64_t end, Scalar inheritedLower);
 
     // Resident queue allocation, regional evaluation and overflow handling.

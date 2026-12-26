@@ -81,14 +81,14 @@ struct MixResult {
     Scalar initialGuessDistance = std::numeric_limits<Scalar>::infinity();
     Scalar initialUpperBound = std::numeric_limits<Scalar>::infinity();
 
-    // Valid Local shortlist records, rejected by boxes, and sent to bounds/FW.
+    // Kept for existing benchmark readers. Mix never submits a separate shortlist.
     uint64_t localSeedPairCount = 0;
     uint64_t localSeedPrunedCount = 0;
     uint64_t localSeedEvaluatedCount = 0;
 
     uint64_t localInputPairCount = 0;
     uint64_t reusedLocalPairCount = 0;
-    uint64_t recoveredPairCount = 0;
+    uint64_t recoveredPairCount = 0; // Legacy complement counter, always zero for Mix.
     uint64_t certifiedExcludedPairCount = 0;
     bool localCoverageVerified = false;
     bool localPruningInherited = false;
