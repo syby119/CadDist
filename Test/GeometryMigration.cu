@@ -49,14 +49,15 @@ static void writePlane(
     bool incomplete = false,
     double xOffset = 0,
     double boundScale = 0,
-    int triangleCount = 4) {
+    int triangleCount = 4,
+    double yOffset = 0) {
     std::ofstream out(filename);
     out << std::setprecision(17);
     out << "Face\n+ type: NURBS\n+ tag: 0\n+ uDegree: 1\n+ vDegree: 1\n"
            "+ ctrlpts: # Writing 4 points\n";
     for (double x : {0.0, 2.0}) {
         for (double y : {0.0, 2.0}) {
-            out << "    + [" << x + xOffset << ", " << y << ", " << z << "]\n";
+            out << "    + [" << x + xOffset << ", " << y + yOffset << ", " << z << "]\n";
         }
     }
     out << "+ weights: # Writing 4 weights\n    + 1\n    + 1\n    + 1\n    + 1\n"
@@ -73,7 +74,7 @@ static void writePlane(
     for (int i = 0; i < triangleCount - (incomplete ? 1 : 0); ++i) {
         double2 centers[]{{1, 0.5}, {1.5, 1}, {1, 1.5}, {0.5, 1}};
         auto center = centers[i % 4];
-        out << "    + obb\n        + origin: [" << center.x + xOffset << ", " << center.y << ", " << z
+        out << "    + obb\n        + origin: [" << center.x + xOffset << ", " << center.y + yOffset << ", " << z
             << "]\n"
                "        + xAxis: [1, 0, 0]\n        + yAxis: [0, 1, 0]\n"
                "        + zAxis: [0, 0, 1]\n        + halfExtent: [1, 1, 0]\n";
@@ -81,7 +82,7 @@ static void writePlane(
     out << "+ Points: # " << 3 * triangleCount << " points\n";
     for (int i = 0; i < triangleCount; ++i) {
         for (auto p : {vertices[i % 4], vertices[(i + 1) % 4], double2{1, 1}}) {
-            out << "    + [" << p.x + xOffset << ", " << p.y << ", " << z << "]\n";
+            out << "    + [" << p.x + xOffset << ", " << p.y + yOffset << ", " << z << "]\n";
         }
     }
     out << "+ normals: # " << 3 * triangleCount << " normals\n";
@@ -94,6 +95,28 @@ static void writePlane(
         out << "    + [" << value << ", " << 10 * value << ", " << 100 * value << "]\n";
     }
     require(bool(out), "Cannot write fixture");
+}
+
+static void checkTrimChordError() {
+    // On the first plane the stored domain has corners (0,0), (2,0), (1,1).
+    // The second plane covers [0,2] x [3,5]. Both lie at z=0.
+    writePlane("chord.ibrep2", 0, false, 0, 0, 1);
+    writePlane("target.ibrep2", 0, false, 0, 0, 4, 3);
+    DistanceQueryApp app("chord.ibrep2", "target.ibrep2");
+    auto const result = app.runMix();
+    require(
+        result.status == DistanceStatus::Converged && result.lowerBound <= 2 && result.upperBound >= 2 &&
+            result.upperBound - result.lowerBound <= result.distanceTolerance,
+        "Mix did not enclose the distance to the stored triangle");
+
+    // Suppose the (0,0) -> (1,1) edge was originally the quadratic
+    // (t, 4t - 3t^2), 0 <= t <= 1. Its highest point occurs at t=2/3.
+    // IBrep2 retains just the chord. Refining that chord cannot recover the arc.
+    constexpr double t = 2.0 / 3.0;
+    constexpr double trimmedDistance = 3 - (4 * t - 3 * t * t);
+    require(
+        result.lowerBound > trimmedDistance + result.distanceTolerance,
+        "The fixture must distinguish trim discretization from solver tolerance");
 }
 
 using TriangleRecord = std::array<double, 34>;
@@ -680,6 +703,7 @@ int main(int argc, char** argv) {
             return 77;
         }
         checkSurface();
+        checkTrimChordError();
         checkWorkspaceReuse();
         checkLocalBlockReduction();
         checkLocalObbPruning();
