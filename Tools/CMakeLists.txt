@@ -21,3 +21,6 @@ if(CADDIST_BUILD_OBB_TOOL)
         target_link_libraries(fillIBrepOBBs PRIVATE OpenMP::OpenMP_CXX)
     endif()
 endif()
+
+caddist_executable(benchmarkMix BenchmarkMix.cpp)
+target_include_directories(benchmarkMix PRIVATE "${PROJECT_SOURCE_DIR}/Source")
