@@ -1,4 +1,7 @@
 add_library(IBrepPreprocess STATIC SecondDerivativeBounds.cpp)
+# Let each executable link the current CUDA objects from CadDistCore.
+# This host-only archive must not capture a stale device registration table.
+set_target_properties(IBrepPreprocess PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
 target_include_directories(IBrepPreprocess PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(IBrepPreprocess PUBLIC CadDist::Core)
 find_package(OpenMP QUIET COMPONENTS CXX)
