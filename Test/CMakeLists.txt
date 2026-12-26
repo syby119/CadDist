@@ -1,0 +1,22 @@
+set(assets "${PROJECT_SOURCE_DIR}/Assets")
+
+function(caddist_test source)
+    get_filename_component(name "${source}" NAME_WE)
+    caddist_executable(${name} "${source}")
+    target_include_directories(${name} PRIVATE "${PROJECT_SOURCE_DIR}/Source")
+    # Some fixtures write temporary IBrep files. Keep each suite isolated.
+    set(workdir "${CMAKE_CURRENT_BINARY_DIR}/fixtures/${name}")
+    file(MAKE_DIRECTORY "${workdir}")
+    add_test(NAME ${name} COMMAND ${name} ${ARGN} WORKING_DIRECTORY "${workdir}")
+    set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+endfunction()
+
+caddist_test(GpuSupport.cu)
+caddist_test(GeometryMigration.cu "${assets}")
+caddist_test(AdaptiveSubdivision.cpp)
+caddist_test(SurfacePairBounds.cu "${assets}")
+caddist_test(TrianglePairQueue.cpp)
+caddist_test(CachedObbLowerBounds.cu)
+caddist_test(SecondDerivativeBounds.cpp "${assets}")
+target_link_libraries(SecondDerivativeBounds PRIVATE IBrepPreprocess)
+add_test(NAME KnotSubdivision COMMAND splitIBrepKnots --self-test)
