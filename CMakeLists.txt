@@ -25,6 +25,7 @@ add_subdirectory(Vendor/GGM EXCLUDE_FROM_ALL)
 add_library(CadDistCore STATIC
     Source/App/BrepLoader.cpp
     Source/App/NurbsSurface.cpp
+    Source/App/DistanceQuery.cpp
     Source/Distance/ModelBvh.cu
     Source/Distance/PatchPairDistanceBounds.cu
     Source/Distance/PatchPairRefinement.cu
@@ -54,3 +55,4 @@ function(caddist_executable target source)
 endfunction()
 
 caddist_executable(CadDist Source/Main.cpp)
+target_compile_definitions(CadDist PRIVATE CADDIST_ASSET_DIR="${PROJECT_SOURCE_DIR}/Assets")
