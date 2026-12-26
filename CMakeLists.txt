@@ -56,3 +56,5 @@ endfunction()
 
 caddist_executable(CadDist Source/Main.cpp)
 target_compile_definitions(CadDist PRIVATE CADDIST_ASSET_DIR="${PROJECT_SOURCE_DIR}/Assets")
+
+add_subdirectory(Tools)
