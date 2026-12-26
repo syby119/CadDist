@@ -5,7 +5,7 @@
 #include <cmath>
 #include <exception>
 #include <fstream>
-#include <iostream>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -31,31 +31,40 @@ static size_t getFaceSlotCount(std::filesystem::path const& path) {
     return count;
 }
 
-template <typename Vec2>
-    requires requires(Vec2 v) {
-        { v.x };
-        { v.y };
+static bool parseScalar(std::string_view text, auto& value) {
+    auto first = text.find_first_not_of(" \t\r");
+    if (first == std::string_view::npos) {
+        return false;
     }
-static Vec2 parseVec2(std::string_view vec2) noexcept {
-    Vec2 v{0, 0};
-
-    auto firstCommaPos{vec2.find_first_of(",", 1)};
-    if (firstCommaPos == std::string::npos) [[unlikely]] {
-        return v;
+    text = text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
+    auto ret = std::from_chars(text.data(), text.data() + text.size(), value);
+    if constexpr (std::is_same_v<std::remove_reference_t<decltype(value)>, float>) {
+        // Display vectors are stored as float, but IBRep writes double.
+        // A finite component smaller than float's range may round to zero;
+        // retain strict rejection of overflow and malformed input.
+        if (ret.ec == std::errc::result_out_of_range && ret.ptr == text.data() + text.size()) {
+            double wide{};
+            auto parsed = std::from_chars(text.data(), text.data() + text.size(), wide);
+            if (parsed.ec == std::errc() && parsed.ptr == text.data() + text.size() && std::isfinite(wide) &&
+                std::abs(wide) < std::numeric_limits<float>::denorm_min()) {
+                value = static_cast<float>(wide);
+                return value == 0;
+            }
+        }
     }
+    return ret.ec == std::errc() && ret.ptr == text.data() + text.size();
+}
 
-    bool success{true};
-    std::from_chars_result ret;
-    ret = std::from_chars(vec2.data(), vec2.data() + firstCommaPos, v.x);
-    success = success && (ret.ec == std::errc());
-    ret = std::from_chars(vec2.data() + firstCommaPos + 2, vec2.data() + vec2.size(), v.y);
-    success = success && (ret.ec == std::errc());
-
-    if (!success) [[unlikely]] {
-        std::cerr << "Cannot parse vec2: " << vec2 << std::endl;
+static double2 parseUV(std::string_view text) {
+    auto const end = text.find_last_not_of(" \t\r");
+    auto const comma = text.find(',');
+    double2 uv{};
+    if (end == std::string_view::npos || text[end] != ']' || comma == std::string_view::npos ||
+        !parseScalar(text.substr(0, comma), uv.x) || !parseScalar(text.substr(comma + 1, end - comma - 1), uv.y) ||
+        !std::isfinite(uv.x) || !std::isfinite(uv.y)) {
+        throw std::runtime_error("Invalid UV coordinates: " + std::string(text));
     }
-
-    return v;
+    return uv;
 }
 
 template <typename Vec3>
@@ -81,29 +90,6 @@ static Vec3 parseVec3(std::string_view vec3) {
         throw std::runtime_error("Cannot parse vec3: " + std::string(vec3));
     }
 
-    auto parseScalar = [](std::string_view text, auto& value) {
-        auto first = text.find_first_not_of(" \t\r");
-        if (first == std::string_view::npos) {
-            return false;
-        }
-        text = text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
-        auto ret = std::from_chars(text.data(), text.data() + text.size(), value);
-        if constexpr (std::is_same_v<std::remove_reference_t<decltype(value)>, float>) {
-            // Display vectors are stored as float, but IBRep writes double.
-            // A finite component smaller than float's range may round to zero;
-            // retain strict rejection of overflow and malformed input.
-            if (ret.ec == std::errc::result_out_of_range && ret.ptr == text.data() + text.size()) {
-                double wide{};
-                auto parsed = std::from_chars(text.data(), text.data() + text.size(), wide);
-                if (parsed.ec == std::errc() && parsed.ptr == text.data() + text.size() && std::isfinite(wide) &&
-                    std::abs(wide) < std::numeric_limits<float>::denorm_min()) {
-                    value = static_cast<float>(wide);
-                    return value == 0;
-                }
-            }
-        }
-        return ret.ec == std::errc() && ret.ptr == text.data() + text.size();
-    };
     if (!parseScalar(vec3.substr(0, firstCommaPos), v.x) ||
         !parseScalar(vec3.substr(firstCommaPos + 1, lastCommaPos - firstCommaPos - 1), v.y) ||
         !parseScalar(vec3.substr(lastCommaPos + 1), v.z)) {
@@ -268,11 +254,10 @@ static BRepFace parseFace(std::ifstream& fp, bool geometryOnly) {
 
         if (std::getline(fp, line) && line.starts_with(uvsPrefix)) {
             for (int i = 0; i < uvCnt; ++i) {
-                if (std::getline(fp, line)) {
-                    constexpr size_t prefixLen = sizeof(uvsDataPrefix);
-                    std::string_view sv{line.data() + prefixLen - 1, line.size() - prefixLen};
-                    face.uvs.push_back(parseVec2<double2>(sv));
+                if (!std::getline(fp, line) || !line.starts_with(uvsDataPrefix)) {
+                    throw std::runtime_error("Missing UV coordinates for face " + std::to_string(face.tag));
                 }
+                face.uvs.push_back(parseUV(std::string_view(line).substr(sizeof(uvsDataPrefix) - 1)));
             }
         }
         else {

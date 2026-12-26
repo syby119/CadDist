@@ -297,6 +297,23 @@ int main(int argc, char** argv) {
         rejects([] { loadBrepGeometry("bounded.ibrep2"); });
         extendIBrep("original.ibrep", "regenerated.ibrep2");
         auto bounded = readFile("bounded.ibrep2");
+        // An unreadable UV must never turn into a different patch at (0, 0).
+        auto uv = bounded.find('[', bounded.find("+ uvs:"));
+        auto uvEnd = bounded.find('\n', uv);
+        for (auto record : {"[1]", "[1,]", "[nan, 0]", "[1, 2.0oops]", "[1, 2, 3]", "[1, 2"}) {
+            auto invalid = bounded;
+            invalid.replace(uv, uvEnd - uv, record);
+            invalidFile(invalid);
+        }
+        auto compact = bounded;
+        compact.replace(uv, uvEnd - uv, "[2,-1]");
+        {
+            std::ofstream file("compact.ibrep2");
+            file << compact;
+        }
+        auto firstUV = loadBrepModel("compact.ibrep2").front().uvs.front();
+        near(firstUV.x, 2);
+        near(firstUV.y, -1);
         require(readFile("regenerated.ibrep2") == bounded, "Repeated conversion changed the output");
         recomputeIBrepBounds("bounded.ibrep2", "recomputed.ibrep2");
         require(
