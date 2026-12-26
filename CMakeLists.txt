@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.25)
 
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+    set(CMAKE_CUDA_ARCHITECTURES 86)
+endif()
+
 project(CadDist LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,4 +13,39 @@ set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 
-add_executable(${PROJECT_NAME} Source/Main.cpp)
+option(CADDIST_USE_DOUBLE "Use double precision for NURBS and distance queries" OFF)
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Vendor/GGM/CMakeLists.txt")
+    message(FATAL_ERROR "Initialize GGM with git submodule update --init -- Vendor/GGM")
+endif()
+# The IBrep validator evaluates extracted Bezier control nets in Bernstein form.
+# They have no cached power coefficients, unlike the runtime B-spline surfaces.
+set(GGM_USE_BEZIER_POWER_BASIS OFF)
+add_subdirectory(Vendor/GGM EXCLUDE_FROM_ALL)
+
+add_library(CadDistCore STATIC
+    Source/App/BrepLoader.cpp
+    Source/App/NurbsSurface.cpp
+    Source/Distance/ModelBvh.cu
+)
+add_library(CadDist::Core ALIAS CadDistCore)
+target_include_directories(CadDistCore PUBLIC Include Base PRIVATE Source)
+target_link_libraries(CadDistCore PUBLIC GGM::GGM)
+target_compile_definitions(CadDistCore PUBLIC CADDIST_USE_DOUBLE=$<BOOL:${CADDIST_USE_DOUBLE}>)
+set_target_properties(CadDistCore PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+if(MSVC)
+    target_compile_options(CadDistCore PUBLIC
+        "$<$<COMPILE_LANGUAGE:CXX>:/Zc:preprocessor;/utf-8>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor;-Xcompiler=/utf-8>")
+endif()
+
+function(caddist_executable target source)
+    add_executable(${target} ${source})
+    target_link_libraries(${target} PRIVATE CadDist::Core)
+    set_target_properties(${target} PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+    if(CMAKE_GENERATOR MATCHES "Visual Studio" AND source MATCHES "\\.cpp$")
+        # MSBuild needs a CUDA source to link device symbols from the core archive.
+        target_sources(${target} PRIVATE "${PROJECT_SOURCE_DIR}/Source/CudaDeviceLink.cu")
+    endif()
+endfunction()
+
+caddist_executable(CadDist Source/Main.cpp)
