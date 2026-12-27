@@ -20,31 +20,7 @@ static NurbsSurface** createGpuSurfaces(std::vector<BRepFace> const& faces) {
     hostSurfaces.reserve(faces.size());
     try {
         for (auto const& face : faces) {
-            if (face.uknots.size() <= face.uDegree + 1 || face.vknots.size() <= face.vDegree + 1) {
-                throw std::runtime_error("Invalid knot counts for face " + std::to_string(face.tag));
-            }
-            uint32_t uCount = static_cast<uint32_t>(face.uknots.size()) - face.uDegree - 1;
-            uint32_t vCount = static_cast<uint32_t>(face.vknots.size()) - face.vDegree - 1;
-            if (face.ctrlpts.size() != size_t(uCount) * vCount || face.weights.size() != face.ctrlpts.size()) {
-                throw std::runtime_error("Invalid control point or weight counts for face " + std::to_string(face.tag));
-            }
-            std::vector<Scalar3> controlPoints;
-            controlPoints.reserve(face.ctrlpts.size());
-            for (auto p : face.ctrlpts) {
-                controlPoints.push_back({Scalar(p.x), Scalar(p.y), Scalar(p.z)});
-            }
-            std::vector<Scalar> weights(face.weights.begin(), face.weights.end());
-            std::vector<Scalar> uKnots(face.uknots.begin(), face.uknots.end());
-            std::vector<Scalar> vKnots(face.vknots.begin(), face.vknots.end());
-            auto* surface = createNurbsSurface(
-                controlPoints.data(),
-                uCount,
-                vCount,
-                weights.data(),
-                uKnots.data(),
-                static_cast<uint32_t>(face.uknots.size()),
-                vKnots.data(),
-                static_cast<uint32_t>(face.vknots.size()));
+            auto* surface = createNurbsSurface(face);
             if (!surface) {
                 throw std::runtime_error("Failed to create GPU surface for face " + std::to_string(face.tag));
             }

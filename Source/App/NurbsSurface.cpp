@@ -1,8 +1,55 @@
 #include "NurbsSurface.h"
+#include "App/BrepFace.h"
 #include "Gpu/Utility.h"
 #include "Gpu/Buffer/Buffer.h"
 
+#include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
+
+NurbsSurface* createNurbsSurface(BRepFace const& face) {
+    auto knotCount = [&](std::vector<double> const& knots, uint32_t degree) {
+        if (knots.size() <= size_t(degree) + 1 || knots.size() > std::numeric_limits<uint32_t>::max()) {
+            throw std::runtime_error("Invalid knot counts for face " + std::to_string(face.tag));
+        }
+        return static_cast<uint32_t>(knots.size());
+    };
+    uint32_t uKnotCount = knotCount(face.uknots, face.uDegree);
+    uint32_t vKnotCount = knotCount(face.vknots, face.vDegree);
+    uint32_t uCount = uKnotCount - face.uDegree - 1;
+    uint32_t vCount = vKnotCount - face.vDegree - 1;
+    if (face.ctrlpts.size() != size_t(uCount) * vCount || face.weights.size() != face.ctrlpts.size()) {
+        throw std::runtime_error("Invalid control point or weight counts for face " + std::to_string(face.tag));
+    }
+
+    // IBrep stores doubles. Only float queries need rounded upload buffers.
+#if CADDIST_USE_DOUBLE
+    auto const& points = face.ctrlpts;
+    auto const& weights = face.weights;
+    auto const& uKnots = face.uknots;
+    auto const& vKnots = face.vknots;
+#else
+    std::vector<Scalar3> points;
+    points.reserve(face.ctrlpts.size());
+    for (auto p : face.ctrlpts) {
+        points.push_back({Scalar(p.x), Scalar(p.y), Scalar(p.z)});
+    }
+    auto toScalars = [](std::vector<double> const& values) {
+        std::vector<Scalar> result;
+        result.reserve(values.size());
+        for (double value : values) {
+            result.push_back(static_cast<Scalar>(value));
+        }
+        return result;
+    };
+    auto weights = toScalars(face.weights);
+    auto uKnots = toScalars(face.uknots);
+    auto vKnots = toScalars(face.vknots);
+#endif
+    return createNurbsSurface(
+        points.data(), uCount, vCount, weights.data(), uKnots.data(), uKnotCount, vKnots.data(), vKnotCount);
+}
 
 NurbsSurface* createNurbsSurface(
     Scalar3 const* controlPoints,

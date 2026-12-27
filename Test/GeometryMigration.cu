@@ -564,28 +564,11 @@ static void checkObbCoverage(std::vector<BRepFace> const& faces) {
                 require(boxExcess(face.bvs[t], p) <= 0, "Stored triangle vertex lies outside its OBB");
             }
         }
-        auto uCount = static_cast<uint32_t>(face.uknots.size()) - face.uDegree - 1;
-        auto vCount = static_cast<uint32_t>(face.vknots.size()) - face.vDegree - 1;
-        std::vector<Scalar3> points;
-        for (auto p : face.ctrlpts) {
-            points.push_back({Scalar(p.x), Scalar(p.y), Scalar(p.z)});
-        }
-        std::vector<Scalar> weights(face.weights.begin(), face.weights.end());
-        std::vector<Scalar> ku(face.uknots.begin(), face.uknots.end());
-        std::vector<Scalar> kv(face.vknots.begin(), face.vknots.end());
         std::vector<Scalar2> uvs;
         for (auto uv : face.uvs) {
             uvs.push_back({Scalar(uv.x), Scalar(uv.y)});
         }
-        auto* surface = createNurbsSurface(
-            points.data(),
-            uCount,
-            vCount,
-            weights.data(),
-            ku.data(),
-            static_cast<uint32_t>(ku.size()),
-            kv.data(),
-            static_cast<uint32_t>(kv.size()));
+        auto* surface = createNurbsSurface(face);
         require(surface != nullptr, "Cannot create sample surface for OBB validation");
         Scalar2* deviceUvs = nullptr;
         OrientedBox* deviceBoxes = nullptr;

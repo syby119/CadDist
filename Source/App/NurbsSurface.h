@@ -2,6 +2,11 @@
 
 #include "Type.h"
 
+struct BRepFace;
+
+// Validate the file dimensions and convert the face to the query precision.
+NurbsSurface* createNurbsSurface(BRepFace const& face);
+
 // Creates a GPU surface in the selected precision. In float mode, construct
 // the power-basis cache in double on the host before rounding it to float.
 // This avoids cancellation while forming coefficients; GPU storage, point
