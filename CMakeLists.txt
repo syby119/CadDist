@@ -14,9 +14,13 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 
 option(CADDIST_USE_DOUBLE "Use double precision for NURBS and distance queries" OFF)
-if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Vendor/GGM/CMakeLists.txt")
-    message(FATAL_ERROR "Initialize GGM with git submodule update --init -- Vendor/GGM")
+
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Vendor/GGM/CMakeLists.txt" OR
+   NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Vendor/CCCL/CMakeLists.txt")
+    message(FATAL_ERROR "Initialize GGM and CCCL with git submodule update --init -- Vendor/GGM Vendor/CCCL")
 endif()
+add_subdirectory(Vendor/CCCL EXCLUDE_FROM_ALL)
+
 # The IBrep validator evaluates extracted Bezier control nets in Bernstein form.
 # They have no cached power coefficients, unlike the runtime B-spline surfaces.
 set(GGM_USE_BEZIER_POWER_BASIS OFF)
@@ -35,7 +39,7 @@ add_library(CadDistCore STATIC
 )
 add_library(CadDist::Core ALIAS CadDistCore)
 target_include_directories(CadDistCore PUBLIC Include Base PRIVATE Source)
-target_link_libraries(CadDistCore PUBLIC GGM::GGM)
+target_link_libraries(CadDistCore PUBLIC CCCL::CCCL GGM::GGM)
 target_compile_definitions(CadDistCore PUBLIC CADDIST_USE_DOUBLE=$<BOOL:${CADDIST_USE_DOUBLE}>)
 set_target_properties(CadDistCore PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 if(MSVC)

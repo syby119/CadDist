@@ -1,3 +1,6 @@
 [submodule "Vendor/GGM"]
 	path = Vendor/GGM
 	url = https://github.com/syby119/GGM.git
+[submodule "Vendor/CCCL"]
+	path = Vendor/CCCL
+	url = https://github.com/NVIDIA/cccl.git

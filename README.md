@@ -11,10 +11,10 @@ CadDist 在 GPU 上计算两个 IBrep2 模型的曲面最小距离。查询采�
 ## 构建与运行
 
 构建需要 CMake 3.25 及以上版本、C++20 编译器和支持 CUDA C++20 的 NVIDIA CUDA Toolkit。
-运行查询需要兼容的 NVIDIA GPU。首次检出后，在仓库根目录初始化 GGM。
+运行查询需要兼容的 NVIDIA GPU。首次检出后，在仓库根目录初始化 GGM 和 CCCL 子模块。
 
 ```shell
-git submodule update --init -- Vendor/GGM
+git submodule update --init -- Vendor/GGM Vendor/CCCL
 ```
 
 在 Visual Studio 2022 的 x64 开发者 PowerShell 中使用 Ninja 预设。
