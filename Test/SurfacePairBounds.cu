@@ -142,7 +142,7 @@ __host__ __device__ static Scalar2 uvAt(Scalar2 const* uvs, Scalar2 bary) {
 
 // Independent double-precision de Boor reference, without the power cache or
 // the production evaluator's basis recurrence.
-__device__ static void deBoor(double4* points, Scalar const* knots, uint32_t span, uint32_t degree, Scalar parameter) {
+__device__ static void deBoor(Double4* points, Scalar const* knots, uint32_t span, uint32_t degree, Scalar parameter) {
     for (uint32_t level = 1; level <= degree; ++level) {
         for (uint32_t j = degree; j >= level; --j) {
             double left = knots[span - degree + j];
@@ -160,7 +160,7 @@ __device__ static double3 pointAt(ModelData model, int triangle, Scalar2 bary) {
     uint32_t pv = surface.getVDegree();
     uint32_t uSpan = ggm::findKnotSpanIndex(surface.uCtrlptCnt, pu, surface.uKnots, uv.x);
     uint32_t vSpan = ggm::findKnotSpanIndex(surface.vCtrlptCnt, pv, surface.vKnots, uv.y);
-    auto* uPoints = static_cast<double4*>(alloca((size_t(pu) + pv + 2) * sizeof(double4)));
+    auto* uPoints = static_cast<Double4*>(alloca((size_t(pu) + pv + 2) * sizeof(Double4)));
     auto* vPoints = uPoints + pu + 1;
     for (uint32_t i = 0; i <= pu; ++i) {
         for (uint32_t j = 0; j <= pv; ++j) {

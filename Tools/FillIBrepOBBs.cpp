@@ -36,7 +36,7 @@ struct Workspace {
 struct HostSurface {
     BRepFace const& face;
     unsigned nu, nv;
-    std::vector<double4> controls;
+    std::vector<Double4> controls;
     explicit HostSurface(BRepFace const& f)
         : face(f)
         , nu(unsigned(f.uknots.size()) - f.uDegree - 1)
@@ -90,7 +90,7 @@ struct HostSurface {
         unsigned sv = span(face.vknots, face.vDegree, nv, v);
         basis(face.uknots, face.uDegree, su, u, work.bu, work);
         basis(face.vknots, face.vDegree, sv, v, work.bv, work);
-        double4 sum{};
+        Double4 sum{};
         for (unsigned i = 0; i <= face.uDegree; ++i) {
             for (unsigned j = 0; j <= face.vDegree; ++j) {
                 auto c = controls[size_t(su - face.uDegree + i) * nv + sv - face.vDegree + j];

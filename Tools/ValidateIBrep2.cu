@@ -29,11 +29,11 @@ static void checkCuda(cudaError_t error) {
 }
 
 struct DeviceSurface {
-    ggm::TRationalBsplineSurface<double4, double3>* data{};
+    ggm::TRationalBsplineSurface<Double4, double3>* data{};
     explicit DeviceSurface(BRepFace const& face) {
         auto uCount = static_cast<uint32_t>(face.uknots.size()) - face.uDegree - 1;
         auto vCount = static_cast<uint32_t>(face.vknots.size()) - face.vDegree - 1;
-        data = ggm::TRationalBsplineSurface<double4, double3>::create(
+        data = ggm::TRationalBsplineSurface<Double4, double3>::create(
             face.ctrlpts.data(),
             uCount,
             vCount,
@@ -47,7 +47,7 @@ struct DeviceSurface {
         }
     }
     ~DeviceSurface() {
-        ggm::TRationalBsplineSurface<double4, double3>::destroy(data);
+        ggm::TRationalBsplineSurface<Double4, double3>::destroy(data);
     }
     DeviceSurface(DeviceSurface const&) = delete;
     DeviceSurface& operator=(DeviceSurface const&) = delete;
@@ -100,11 +100,11 @@ sampleUV(double2 a, double2 b, double2 c, size_t triangle, uint32_t face, int sa
 }
 
 __global__ static void sampleDerivatives(
-    ggm::TRationalBsplineSurface<double4, double3> const* surface,
+    ggm::TRationalBsplineSurface<Double4, double3> const* surface,
     double2 const* uvs,
     size_t count,
     uint32_t face,
-    double4* patches,
+    Double4* patches,
     SampleMaximum* output) {
     size_t triangle = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (triangle >= count) {
@@ -134,7 +134,7 @@ __global__ static void sampleDerivatives(
         double uscale = 1 / (surface->uKnots[i + 1] - surface->uKnots[i]);
         double vscale = 1 / (surface->vKnots[j + 1] - surface->vKnots[j]);
         size_t patchIndex = (i - p) * (surface->vCtrlptCnt - q) + (j - q);
-        ggm::TRationalBezierSurface<double4, double3> patch{patches + patchIndex * (p + 1) * (q + 1), p, q};
+        ggm::TRationalBezierSurface<Double4, double3> patch{patches + patchIndex * (p + 1) * (q + 1), p, q};
         patch.getSecondDerivatives(
             (uv.x - surface->uKnots[i]) * uscale, (uv.y - surface->vKnots[j]) * vscale, derivatives);
         derivatives[0] = ggm::mul(uscale * uscale, derivatives[0]);
@@ -218,7 +218,7 @@ struct ReferencePatch {
     int p{}, q{};
     long double u0{}, v0{}, du{}, dv{};
     std::array<ReferenceNet, 6> nets;
-    ReferencePatch(double4 const* points, int pu, int pv, double ua, double ub, double va, double vb)
+    ReferencePatch(Double4 const* points, int pu, int pv, double ua, double ub, double va, double vb)
         : p(pu)
         , q(pv)
         , u0(ua)
@@ -290,13 +290,13 @@ int main(int argc, char** argv) {
             size_t patchSize = size_t(p + 1) * (q + 1);
             bool constantWeights = std::all_of(
                 face.weights.begin(), face.weights.end(), [&](double w) { return w == face.weights.front(); });
-            std::vector<double4> points(face.ctrlpts.size());
+            std::vector<Double4> points(face.ctrlpts.size());
             for (size_t i = 0; i < points.size(); ++i) {
                 auto point = face.ctrlpts[i];
                 double w = constantWeights ? 1 : face.weights[i];
                 points[i] = {w * point.x, w * point.y, w * point.z, w};
             }
-            std::vector<double4> patches(size_t(uCount - p) * (vCount - q) * patchSize);
+            std::vector<Double4> patches(size_t(uCount - p) * (vCount - q) * patchSize);
             std::vector<double> Eu(size_t(p + 1) * (p + 1)), Ev(size_t(q + 1) * (q + 1));
             for (uint32_t i = p; i < uCount; ++i) {
                 if (face.uknots[i + 1] <= face.uknots[i]) {
@@ -328,9 +328,9 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            gpu::Buffer<double4> devicePatches(patches.size());
+            gpu::Buffer<Double4> devicePatches(patches.size());
             checkCuda(cudaMemcpy(
-                devicePatches.data(), patches.data(), patches.size() * sizeof(double4), cudaMemcpyHostToDevice));
+                devicePatches.data(), patches.data(), patches.size() * sizeof(Double4), cudaMemcpyHostToDevice));
             checkCuda(
                 cudaMemcpy(uvs.data(), face.uvs.data(), face.uvs.size() * sizeof(double2), cudaMemcpyHostToDevice));
             sampleDerivatives<<<static_cast<unsigned>((count + 127) / 128), 128>>>(

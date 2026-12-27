@@ -10,11 +10,18 @@
 #define CADDIST_USE_DOUBLE 0
 #endif
 
+// Preserve the 16-byte alignment of homogeneous points in host and device buffers.
+#if CUDART_VERSION >= 13000
+using Double4 = double4_16a;
+#else
+using Double4 = double4;
+#endif
+
 #if CADDIST_USE_DOUBLE
 using Scalar = double;
 using Scalar2 = double2;
 using Scalar3 = double3;
-using Scalar4 = double4;
+using Scalar4 = Double4;
 using ScalarBits = uint64_t;
 #else
 using Scalar = float;

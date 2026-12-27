@@ -67,7 +67,7 @@ NurbsSurface* createNurbsSurface(
         return nullptr;
     }
     try {
-        std::vector<double4> points(size_t(uCount) * vCount);
+        std::vector<Double4> points(size_t(uCount) * vCount);
         for (size_t i = 0; i < points.size(); ++i) {
             // Match the selected-precision homogeneous control points exactly.
             Scalar w = weights[i];
@@ -83,14 +83,14 @@ NurbsSurface* createNurbsSurface(
         size_t pu = uKnotCount - uCount - 1;
         size_t pv = vKnotCount - vCount - 1;
         size_t count = (pu + 1) * (pv + 1) * (uCount - pu) * (vCount - pv);
-        auto coefficients = gpu::Buffer<double4>::adopt(
+        auto coefficients = gpu::Buffer<Double4>::adopt(
             ggm::calcBsplineCoefficientMatrices(
                 points.data(), uCount, vCount, ku.data(), uKnotCount, kv.data(), vKnotCount),
             count);
         if (!coefficients) {
             throw std::runtime_error("Cannot construct NURBS coefficient cache");
         }
-        std::vector<double4> hostCoefficients(count);
+        std::vector<Double4> hostCoefficients(count);
         std::vector<Scalar4> selected(count);
         coefficients.copyToHost(hostCoefficients.data());
         for (size_t i = 0; i < count; ++i) {
