@@ -62,7 +62,7 @@ static void checkBuffers() {
     require(output == input && device.sizeBytes() == sizeof(input), "Device buffer copy failed");
 
     int* original = device.data();
-    device.reallocate(std::max<size_t>(device.size(), 2));
+    device.reserve(2);
     device.copyToHost(output.data());
     require(
         device.data() == original && device.size() == input.size() && output == input,
@@ -76,8 +76,10 @@ static void checkBuffers() {
     require(assigned.empty() && adopted.data() == original, "Device buffer release/adopt failed");
     adopted.copyToHost(output.data());
     require(output == input, "Ownership transfer changed device contents");
-    adopted.reallocate(8);
-    require(adopted.size() == 8, "Device buffer reallocation failed");
+    adopted.reserve(8);
+    require(adopted.size() == 8, "Device buffer growth failed");
+    adopted.reallocate(4);
+    require(adopted.size() == 4, "Device buffer reallocation failed");
     adopted.reallocate(0);
     require(adopted.empty() && !adopted, "Device buffer zero-size reallocation failed");
 
@@ -109,7 +111,7 @@ static void checkBuffers() {
     gpu::PinnedBuffer<int> pinned(4);
     pinned.copyFromHost(input.data());
     int* pinnedPointer = pinned.data();
-    pinned.reallocate(std::max<size_t>(pinned.size(), 2));
+    pinned.reserve(2);
     pinned.copyToHost(output.data());
     require(
         pinned.data() == pinnedPointer && pinned.size() == input.size() && output == input,
@@ -126,6 +128,8 @@ static void checkBuffers() {
         pinned.empty() && pinnedMoved.empty() && pinnedAssigned.empty() && pinnedAdopted.data() == pinnedPointer &&
             output == input,
         "Pinned ownership transfer failed");
+    pinnedAdopted.reserve(8);
+    require(pinnedAdopted.size() == 8, "Pinned buffer growth failed");
     pinnedAdopted.reallocate(0);
     require(pinnedAdopted.empty(), "Pinned buffer zero-size reallocation failed");
 
