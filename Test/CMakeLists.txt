@@ -12,6 +12,7 @@ function(caddist_test source)
 endfunction()
 
 caddist_test(GpuSupport.cu)
+caddist_test(CadUntrimLoader.cpp)
 caddist_test(GeometryMigration.cu "${assets}")
 caddist_test(AdaptiveSubdivision.cpp)
 caddist_test(SurfacePairBounds.cu "${assets}")
