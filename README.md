@@ -63,18 +63,51 @@ auto model = loadCadUntrimModel("model.cadut");
 auto triangleCount = model.cPatches.size() + model.hPatches.size() + model.tPatches.size();
 ```
 
+[CadUntrimModel](Include/App/CadUntrimModel.h) 在 CPU 上保留文件记录，包括边界曲线、有向参数区间和 Bernstein 系数。
 每个三角片的 `face` 索引指向 `model.faces`，面的 `surface` 索引指向 `model.geometry`。
 多个面可共享同一支撑曲面，各自保留按行存储的 3×4 放置矩阵 `placement`。
+含 Q 或 R 四边形的文件会抛出异常，以免漏读部分模型。
 
-| 数组 | UV 域中的边界 | 保存的数据 |
+## 在 GPU 上计算三角片的 UV
+
+三种计算类型位于全局命名空间，可单独包含各自的头文件。给定参考三角形上的
+`s ≥ 0, t ≥ 0, s+t ≤ 1`，`patch.uv(s, t)` 返回 `double2`。这一步始终使用双精度，
+避免相邻的 UV 端点在单精度下重合。`reversed` 为真时，求值函数会先交换 `s,t`。
+
+| 类型 | UV 域中的边界 | 正向映射 |
 | --- | --- | --- |
-| `cPatches` | 两条曲边和一条直边 | 从同一尖端出发的两条参数曲线及有向区间 |
-| `hPatches` | 一条曲边和两条直边 | 顶点和对面的参数曲线及有向区间 |
-| `tPatches` | 三条直边 | 依次为 P、A、B 的三个 UV 顶点 |
+| [CPatch](Include/Geometry/CPatch.h) | 两条曲边和一条直边 | Bernstein 映射，`x=s+t, y=t` |
+| [HPatch](Include/Geometry/HPatch.h) | 一条曲边和两条直边 | Bernstein 映射，`x=t, y=s` |
+| [TPatch](Include/Geometry/TPatch.h) | 三条直边 | `(1-s-t)P + sA + tB` |
 
-C、H 的 `coefficients.start` 和 `count` 以行为单位引用 `model.coefficients` 中的 Bernstein 系数。
-顶点和系数保持正向顺序，`reversed` 为真时在求值前交换参考坐标 `s,t`。
-含 Q 或 R 四边形的文件会抛出异常，以免漏读部分模型。当前 `DistanceQueryApp` 仍以 IBrep2 为输入。
+[GpuPatches](Include/App/GpuPatches.h) 将三类计算数据分别上传到设备。C、H 的
+[Bernstein 映射](Include/Geometry/BernsteinMap.h) 直接引用同一块显存中的各自系数段。
+上传后可释放 CPU 记录。所有使用这些指针的内核完成前须保留 `GpuPatches` 实例。
+
+```cuda
+#include "App/GpuPatches.h"
+
+template <class Patch>
+__global__ void sampleUV(Patch const* patches, size_t count, double2* result) {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) {
+        result[i] = patches[i].uv(0.25, 0.5);
+    }
+}
+
+void sampleCurvedPatches(CadUntrimModel const& model) {
+    GpuPatches gpu(model);
+    auto const& patches = gpu.cPatches(); // 也可使用 hPatches() 或 tPatches()
+    if (!patches.empty()) {
+        gpu::Buffer<double2> result(patches.size());
+        sampleUV<<<divUp(patches.size(), 128), 128>>>(patches.data(), patches.size(), result.data());
+        CHECK_CUDA(cudaDeviceSynchronize());
+    }
+}
+```
+
+这里计算的是支撑曲面的参数坐标。三维点还需在支撑曲面上求值并应用面的放置矩阵。
+当前 `DistanceQueryApp` 仍以 IBrep2 为输入。
 
 ## 工具
 
