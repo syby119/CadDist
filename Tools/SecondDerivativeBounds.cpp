@@ -87,12 +87,10 @@ static bool patchInteriorBounds(Surface const& surface, double2 a, double2 b, do
     auto box = Impl::bounds(triangle);
     uint32_t const uCount = surface.uCtrlptCnt;
     uint32_t const vCount = surface.vCtrlptCnt;
-    uint32_t const uDegree = surface.uDegree;
-    uint32_t const vDegree = surface.vDegree;
-    int const p = int(uDegree);
-    int const q = int(vDegree);
-    uint32_t const uKnotCount = uCount + uDegree + 1;
-    uint32_t const vKnotCount = vCount + vDegree + 1;
+    int const p = int(surface.uDegree);
+    int const q = int(surface.vDegree);
+    uint32_t const uKnotCount = surface.getUKnotCount();
+    uint32_t const vKnotCount = surface.getVKnotCount();
     auto continuous = [](Scalar const* knots, uint32_t count, int degree, Scalar knot) {
         // A float query rounds both the UV endpoint and this equal knot to
         // exactly the same value. Do not use the one-sided simplification if
