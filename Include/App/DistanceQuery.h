@@ -31,18 +31,12 @@ public:
     void reserveQueryMemory(Options const& options = {}, size_t localCandidateCapacity = 1u << 20);
 
 private:
-    // Raw GPU allocations for one model, all in the same BVH ordering.
-    // The application owns these pointers and releases them through releaseModel.
-    ModelData m_modelA;
-    ModelData m_modelB;
+    // Keep ownership separate from the ModelData views passed to kernels.
+    struct GpuModel;
+    std::unique_ptr<GpuModel> m_modelA;
+    std::unique_ptr<GpuModel> m_modelB;
 
     // Each stage retains its own device storage across synchronous queries.
     std::unique_ptr<LocalDistanceWorkspace> m_localWorkspace;
     std::unique_ptr<GlobalDistanceWorkspace> m_globalWorkspace;
-
-private:
-    static void loadModel(ModelData& model, std::string const& path);
-    static void releaseModel(ModelData& model) noexcept;
-
-    void release() noexcept;
 };

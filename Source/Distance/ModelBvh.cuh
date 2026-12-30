@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Type.h"
+#include "Gpu/Buffer/Buffer.h"
 
 #include <cuda/std/bit>
 #include <vector>
@@ -14,9 +15,18 @@ struct ModelPatches {
     std::vector<int> triangleToSurface;
 };
 
-// Upload all triangle attributes in the same BVH order. Model assembly checks
-// that every patch has an OBB and a derivative bound.
-void buildModelBvh(ModelPatches const& patches, ModelData& model);
+// Owns the device arrays in one shared BVH ordering. ModelData only borrows them.
+struct ModelBvh {
+    gpu::Buffer<AlignedBox> nodes;
+    gpu::Buffer<float3> vertices;
+    gpu::Buffer<Scalar2> uvs;
+    gpu::Buffer<BV> boxes;
+    gpu::Buffer<Scalar3> secondDerivativeBounds;
+    gpu::Buffer<int> triangleToSurface;
+    int depth = 0;
+};
+
+ModelBvh buildModelBvh(ModelPatches const& patches);
 
 // The high bit of a one-based heap index marks the root. Each remaining
 // bit selects a child. The left child gets the extra triangle on odd splits.

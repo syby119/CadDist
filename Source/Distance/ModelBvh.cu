@@ -1,5 +1,4 @@
 #include "ModelBvh.cuh"
-#include "Gpu/Buffer/Buffer.h"
 
 #include <algorithm>
 #include <array>
@@ -142,33 +141,25 @@ static gpu::Buffer<T> uploadInBvhOrder(std::vector<T> const& values, std::vector
     return device;
 }
 
-void buildModelBvh(ModelPatches const& patches, ModelData& model) {
+ModelBvh buildModelBvh(ModelPatches const& patches) {
     int triangleCount = static_cast<int>(patches.bvs.size());
-    int depth = std::bit_width(unsigned(triangleCount));
-    int firstLeaf = 1 << (depth - 1);
+    ModelBvh bvh;
+    bvh.depth = std::bit_width(unsigned(triangleCount));
+    int firstLeaf = 1 << (bvh.depth - 1);
     BvhLeafOrdering ordering(patches.vertices.data(), triangleCount);
-    ordering.build(depth);
+    ordering.build(bvh.depth);
     auto const& order = ordering.triangleOrder();
 
-    auto vertices = uploadInBvhOrder<3>(patches.vertices, order);
-    auto parameters = uploadInBvhOrder<3>(patches.uvs, order);
-    auto surfaceIndices = uploadInBvhOrder(patches.triangleToSurface, order);
-    auto derivativeBounds = uploadInBvhOrder(patches.secondDerivativeBounds, order);
-    auto boxes = uploadInBvhOrder(patches.bvs, order);
-    gpu::Buffer<AlignedBox> bvh(2 * size_t(firstLeaf));
+    bvh.vertices = uploadInBvhOrder<3>(patches.vertices, order);
+    bvh.uvs = uploadInBvhOrder<3>(patches.uvs, order);
+    bvh.triangleToSurface = uploadInBvhOrder(patches.triangleToSurface, order);
+    bvh.secondDerivativeBounds = uploadInBvhOrder(patches.secondDerivativeBounds, order);
+    bvh.boxes = uploadInBvhOrder(patches.bvs, order);
+    bvh.nodes.reallocate(2 * size_t(firstLeaf));
     gpu::Buffer<int> childCounts(firstLeaf);
     CHECK_CUDA(cudaMemset(childCounts.data(), 0, childCounts.sizeBytes()));
     buildBvhNodeBoxesKernel<<<(firstLeaf + 127) / 128, 128>>>(
-        bvh.data(), boxes.data(), childCounts.data(), firstLeaf, triangleCount);
+        bvh.nodes.data(), bvh.boxes.data(), childCounts.data(), firstLeaf, triangleCount);
     CHECK_CUDA(cudaDeviceSynchronize());
-
-    // Transfer ownership only after every allocation and the build succeed.
-    model.triangleCount = triangleCount;
-    model.bvhDepth = depth;
-    model.bvh = bvh.release();
-    model.vertices = vertices.release();
-    model.uvs = parameters.release();
-    model.triangleToSurface = surfaceIndices.release();
-    model.secondDerivativeBounds = derivativeBounds.release();
-    model.bvs = boxes.release();
+    return bvh;
 }

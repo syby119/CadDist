@@ -6,79 +6,50 @@
 #include "Distance/GlobalDistanceQuery.cuh"
 #include "NurbsSurface.h"
 #include "Gpu/Buffer/Buffer.h"
+#include "Gpu/Utility.h"
 
-#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
-#include <string_view>
 #include <utility>
+#include <vector>
 
-static NurbsSurface** createGpuSurfaces(std::vector<BRepFace> const& faces) {
-    std::vector<NurbsSurface*> hostSurfaces;
-    hostSurfaces.reserve(faces.size());
-    try {
-        for (auto const& face : faces) {
-            auto* surface = createNurbsSurface(face);
-            if (!surface) {
-                throw std::runtime_error("Failed to create GPU surface for face " + std::to_string(face.tag));
-            }
-            hostSurfaces.push_back(surface);
-        }
-        gpu::Buffer<NurbsSurface*> surfaces(hostSurfaces.size());
-        if (surfaces) {
-            surfaces.copyFromHost(hostSurfaces.data());
-        }
-        return surfaces.release();
+// Rounding down a saved derivative bound could shrink the patch enclosure.
+static Scalar upperBound(double value) {
+    Scalar converted = static_cast<Scalar>(value);
+    if (static_cast<double>(converted) < value) {
+        return std::nextafter(converted, std::numeric_limits<Scalar>::infinity());
     }
-    catch (...) {
-        for (auto* surface : hostSurfaces) {
-            NurbsSurface::destroy(surface);
-        }
-        throw;
-    }
+    return converted;
 }
 
-static void destroyGpuSurfaces(NurbsSurface**& surfaces, int count) noexcept {
-    if (!surfaces) {
-        return;
-    }
-    for (int i = 0; i < count; ++i) {
-        NurbsSurface* surface = nullptr;
-        auto error = cudaMemcpy(&surface, surfaces + i, sizeof(surface), cudaMemcpyDeviceToHost);
-        LOG_CUDA(error);
-        if (error == cudaSuccess) {
-            NurbsSurface::destroy(surface);
+static size_t countVertices(std::vector<BRepFace> const& faces) {
+    size_t total = 0;
+    for (auto const& face : faces) {
+        auto vertices = face.positions.size();
+        auto triangles = vertices / 3;
+        if (vertices % 3 != 0 || vertices != face.uvs.size() || face.secondDerivativeBounds.size() != triangles) {
+            throw std::runtime_error("Invalid IBrep2 model: vertex, UV or second derivative bound count mismatch");
         }
+        if (face.bvs.size() != triangles) {
+            throw std::runtime_error(
+                "Invalid IBrep2 model: OBB count must match triangle count for face " + std::to_string(face.tag) +
+                " (OBBs=" + std::to_string(face.bvs.size()) + ", triangles=" + std::to_string(triangles) + ")");
+        }
+        total += vertices;
     }
-    LOG_CUDA(cudaFree(std::exchange(surfaces, nullptr)));
+    if (total == 0) {
+        throw std::runtime_error("Invalid IBrep model: no triangles");
+    }
+    if (total > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error("Model exceeds the supported vertex index range");
+    }
+    return total;
 }
 
 static ModelPatches assembleModelPatches(std::vector<BRepFace> const& faces) {
-    size_t totalPositions = 0;
-    for (auto const& face : faces) {
-        if (face.positions.size() % 3 != 0 || face.positions.size() != face.uvs.size() ||
-            face.secondDerivativeBounds.size() != face.positions.size() / 3) {
-            throw std::runtime_error("Invalid IBrep2 model: vertex, UV or second derivative bound count mismatch");
-        }
-        if (face.bvs.size() != face.positions.size() / 3) {
-            throw std::runtime_error(
-                "Invalid IBrep2 model: OBB count must match triangle count for face " + std::to_string(face.tag) +
-                " (OBBs=" + std::to_string(face.bvs.size()) +
-                ", triangles=" + std::to_string(face.positions.size() / 3) + ")");
-        }
-        totalPositions += face.positions.size();
-    }
-
-    if (totalPositions == 0) {
-        throw std::runtime_error("Invalid IBrep model: no triangles");
-    }
-
-    if (totalPositions > static_cast<size_t>(std::numeric_limits<int>::max())) {
-        throw std::runtime_error("Model exceeds the supported vertex index range");
-    }
-
+    size_t totalPositions = countVertices(faces);
     size_t triCount = totalPositions / 3;
     ModelPatches patches;
     patches.vertices.reserve(totalPositions);
@@ -86,15 +57,6 @@ static ModelPatches assembleModelPatches(std::vector<BRepFace> const& faces) {
     patches.bvs.reserve(triCount);
     patches.secondDerivativeBounds.reserve(triCount);
     patches.triangleToSurface.reserve(triCount);
-
-    // Rounding down a saved derivative bound could shrink the patch enclosure.
-    auto upperBound = [](double value) {
-        Scalar converted = static_cast<Scalar>(value);
-        if (static_cast<double>(converted) < value) {
-            converted = std::nextafter(converted, std::numeric_limits<Scalar>::infinity());
-        }
-        return converted;
-    };
 
     for (auto const& face : faces) {
         patches.vertices.insert(patches.vertices.end(), face.positions.begin(), face.positions.end());
@@ -107,123 +69,123 @@ static ModelPatches assembleModelPatches(std::vector<BRepFace> const& faces) {
             patches.secondDerivativeBounds.push_back({upperBound(bound.x), upperBound(bound.y), upperBound(bound.z)});
         }
     }
-
     return patches;
 }
 
-DistanceQueryApp::DistanceQueryApp(std::string const& ibrep1, std::string const& ibrep2)
-    : m_localWorkspace(std::make_unique<LocalDistanceWorkspace>())
-    , m_globalWorkspace(std::make_unique<GlobalDistanceWorkspace>()) {
-    try {
-        loadModel(m_modelA, ibrep1);
-        loadModel(m_modelB, ibrep2);
-        // Traverse both trees until A reaches its leaves, then descend B alone.
-        if (m_modelA.triangleCount > m_modelB.triangleCount) {
-            std::swap(m_modelA, m_modelB);
+struct DistanceQueryApp::GpuModel {
+    // Keep the owners on the host so cleanup never has to download the pointer table.
+    std::vector<OwnedNurbsSurface> surfaces;
+    gpu::Buffer<NurbsSurface*> surfaceTable;
+    ModelBvh bvh;
+    ModelData view;
+
+    explicit GpuModel(std::string const& path) {
+        auto faces = loadBrepModel(path);
+        auto patches = assembleModelPatches(faces);
+
+        std::vector<NurbsSurface*> pointers;
+        pointers.reserve(faces.size());
+        surfaces.reserve(faces.size());
+        for (auto const& face : faces) {
+            auto& surface = surfaces.emplace_back(createNurbsSurface(face));
+            if (!surface) {
+                throw std::runtime_error("Failed to create GPU surface for face " + std::to_string(face.tag));
+            }
+            pointers.push_back(surface.get());
         }
-        reserveQueryMemory();
+        surfaceTable.reallocate(pointers.size());
+        surfaceTable.copyFromHost(pointers.data());
+        bvh = buildModelBvh(patches);
+
+        view.bvh = bvh.nodes.data();
+        view.bvhDepth = bvh.depth;
+        view.vertices = bvh.vertices.data();
+        view.bvs = bvh.boxes.data();
+        view.uvs = bvh.uvs.data();
+        view.triangleToSurface = bvh.triangleToSurface.data();
+        view.secondDerivativeBounds = bvh.secondDerivativeBounds.data();
+        view.triangleCount = static_cast<int>(bvh.boxes.size());
+        view.surfaces = surfaceTable.data();
+        view.surfaceCount = static_cast<int>(surfaces.size());
     }
-    catch (...) {
-        release();
-        throw;
+};
+
+DistanceQueryApp::DistanceQueryApp(std::string const& ibrep1, std::string const& ibrep2)
+    : m_modelA(std::make_unique<GpuModel>(ibrep1))
+    , m_modelB(std::make_unique<GpuModel>(ibrep2))
+    , m_localWorkspace(std::make_unique<LocalDistanceWorkspace>())
+    , m_globalWorkspace(std::make_unique<GlobalDistanceWorkspace>()) {
+    // Traverse both trees until A reaches its leaves, then descend B alone.
+    if (gpuModelA().triangleCount > gpuModelB().triangleCount) {
+        std::swap(m_modelA, m_modelB);
     }
+    reserveQueryMemory();
 }
 
-// Fill an empty model. Partial GPU ownership remains attached to it so the
-// constructor can release both models if loading or reservation fails.
-void DistanceQueryApp::loadModel(ModelData& model, std::string const& path) {
-    auto faces = loadBrepModel(path);
-    auto patches = assembleModelPatches(faces);
-    model.surfaces = createGpuSurfaces(faces);
-    model.surfaceCount = static_cast<int>(faces.size());
-    buildModelBvh(patches, model);
+DistanceQueryApp::~DistanceQueryApp() noexcept = default;
+
+ModelData const& DistanceQueryApp::gpuModelA() const noexcept {
+    return m_modelA->view;
 }
 
-DistanceQueryApp::~DistanceQueryApp() noexcept {
-    release();
+ModelData const& DistanceQueryApp::gpuModelB() const noexcept {
+    return m_modelB->view;
 }
 
 void DistanceQueryApp::reserveQueryMemory(Options const& options, size_t localCandidateCapacity) {
-    if (options.queueCapacity <= 0 || localCandidateCapacity > (size_t(std::numeric_limits<int>::max()) - 127) / 4) {
+    if (options.queueCapacity <= 0 || localCandidateCapacity > LocalDistanceWorkspace::maxCandidateCapacity) {
         throw std::invalid_argument("Invalid query memory capacity");
     }
 
     m_localWorkspace->reserve(localCandidateCapacity);
-    int capacity = options.adaptiveQueueCapacity ? std::min(options.queueCapacity, 262144) : options.queueCapacity;
     m_globalWorkspace->reserve(
-        m_modelA.triangleCount, m_modelB.triangleCount, capacity, static_cast<int>(localCandidateCapacity));
+        gpuModelA().triangleCount,
+        gpuModelB().triangleCount,
+        initialQueueCapacity(options),
+        static_cast<int>(localCandidateCapacity));
 }
 
-ModelData const& DistanceQueryApp::gpuModelA() const noexcept {
-    return m_modelA;
-}
-
-ModelData const& DistanceQueryApp::gpuModelB() const noexcept {
-    return m_modelB;
-}
-
-Result DistanceQueryApp::run(Options const& options) {
-    GlobalDistanceOptions configured{options};
-    configured.modelRootA = m_modelA.bvh + 1;
-    configured.modelRootB = m_modelB.bvh + 1;
-
-    auto started = std::chrono::steady_clock::now();
-    float localGpuTimeMs = 0;
+// On capacity or allocation failure, leave candidates unset. Refinement then
+// enumerates the entire domain instead of inheriting a partial frontier.
+static float findCandidates(
+    LocalDistanceWorkspace& workspace,
+    ModelData const& a,
+    ModelData const& b,
+    GlobalDistanceOptions& options) {
     try {
-        auto local = m_localWorkspace->findCandidates(m_modelA, m_modelB);
+        auto local = workspace.findCandidates(a, b);
         // The workspace owns these arrays through synchronous refinement.
-        configured.candidates = local.coverage;
-        configured.initialGuess = local.initialGuess;
-        localGpuTimeMs = local.gpuTimeMs;
+        options.candidates = local.coverage;
+        options.initialGuess = local.initialGuess;
+        return local.gpuTimeMs;
     }
     catch (std::overflow_error const&) {
-        // A partial frontier cannot establish which pairs were excluded.
+        return 0;
     }
-    catch (std::runtime_error const& error) {
-        if (std::string_view(error.what()).find("cudaErrorMemoryAllocation") == std::string_view::npos) {
+    catch (gpu::CudaError const& error) {
+        if (error.code() != cudaErrorMemoryAllocation) {
             throw;
         }
         (void)cudaGetLastError();
+        return 0;
     }
+}
 
-    // When the candidate frontier overflowed, no exclusions are inherited.
-    // Regenerate the full coverage in bounded pages with the same refinement stage.
-    float const localTimeMs =
-        std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - started).count();
-    auto result = refineDistanceBounds(m_modelA, m_modelB, configured, nullptr, m_globalWorkspace.get());
+Result DistanceQueryApp::run(Options const& options) {
+    auto const& a = gpuModelA();
+    auto const& b = gpuModelB();
+    GlobalDistanceOptions configured{options};
+    configured.modelRootA = a.bvh + 1;
+    configured.modelRootB = b.bvh + 1;
+
+    auto started = std::chrono::steady_clock::now();
+    float localGpuTimeMs = findCandidates(*m_localWorkspace, a, b, configured);
+    float localTimeMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - started).count();
+
+    auto result = refineDistanceBounds(a, b, configured, nullptr, m_globalWorkspace.get());
     result.localTimeMs = localTimeMs;
     result.localGpuTimeMs = localGpuTimeMs;
     result.localInitializationFailed = !configured.candidates;
     result.totalTimeMs = result.globalTimeMs + localTimeMs;
     return result;
-}
-
-void DistanceQueryApp::releaseModel(ModelData& model) noexcept {
-    destroyGpuSurfaces(model.surfaces, model.surfaceCount);
-    if (model.bvh) {
-        LOG_CUDA(cudaFree(std::exchange(model.bvh, nullptr)));
-    }
-    if (model.vertices) {
-        LOG_CUDA(cudaFree(std::exchange(model.vertices, nullptr)));
-    }
-    if (model.uvs) {
-        LOG_CUDA(cudaFree(std::exchange(model.uvs, nullptr)));
-    }
-    if (model.bvs) {
-        LOG_CUDA(cudaFree(std::exchange(model.bvs, nullptr)));
-    }
-    if (model.triangleToSurface) {
-        LOG_CUDA(cudaFree(std::exchange(model.triangleToSurface, nullptr)));
-    }
-    if (model.secondDerivativeBounds) {
-        LOG_CUDA(cudaFree(std::exchange(model.secondDerivativeBounds, nullptr)));
-    }
-    model = {};
-}
-
-void DistanceQueryApp::release() noexcept {
-    m_globalWorkspace.reset();
-    m_localWorkspace.reset();
-    releaseModel(m_modelA);
-    releaseModel(m_modelB);
 }

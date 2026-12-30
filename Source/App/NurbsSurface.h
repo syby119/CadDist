@@ -2,7 +2,17 @@
 
 #include "Type.h"
 
+#include <memory>
+
 struct BRepFace;
+
+struct NurbsSurfaceDeleter {
+    void operator()(NurbsSurface* surface) const noexcept {
+        NurbsSurface::destroy(surface);
+    }
+};
+
+using OwnedNurbsSurface = std::unique_ptr<NurbsSurface, NurbsSurfaceDeleter>;
 
 // Validate the file dimensions and convert the face to the query precision.
 NurbsSurface* createNurbsSurface(BRepFace const& face);
