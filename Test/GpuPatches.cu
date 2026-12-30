@@ -1,8 +1,17 @@
 #include "App/GpuPatches.h"
 #include "App/CadUntrimModel.h"
 #include "Gpu/Utility.h"
+#include "Type.h"
 
+#include <GGM/Surface/BezierSurface.h>
+#include <GGM/Surface/BsplineSurface.h>
+#include <GGM/Surface/Cone.h>
+#include <GGM/Surface/Cylinder.h>
 #include <GGM/Surface/Plane.h>
+#include <GGM/Surface/RationalBezierSurface.h>
+#include <GGM/Surface/RationalBsplineSurface.h>
+#include <GGM/Surface/Sphere.h>
+#include <GGM/Surface/Torus.h>
 
 #include <array>
 #include <cmath>
@@ -10,7 +19,9 @@
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 static_assert(
@@ -115,6 +126,103 @@ static auto check(char const* name, gpu::Buffer<Patch> const& patches, Records c
     return samples;
 }
 
+// Each sample uses a known point on the GGM object, independent of the UV map.
+static __global__ void sampleSurfaces(TPatch const* patches, double3* result) {
+    auto i = threadIdx.x;
+    auto s = patches[i].surface;
+    switch (surfaceType(s)) {
+    case ggm::SurfaceType::Cylinder:
+        result[i] = surfacePointer<ggm::TCylinder<double3>>(s)->getPoint(0, 1);
+        break;
+    case ggm::SurfaceType::Cone:
+        result[i] = surfacePointer<ggm::TCone<double3>>(s)->getPoint(0, 1);
+        break;
+    case ggm::SurfaceType::Sphere:
+        result[i] = surfacePointer<ggm::TSphere<double3>>(s)->getPoint(0, 0);
+        break;
+    case ggm::SurfaceType::Torus:
+        result[i] = surfacePointer<ggm::TTorus<double3>>(s)->getPoint(0, 1.5707963267948966);
+        break;
+    case ggm::SurfaceType::Bezier:
+        result[i] = surfacePointer<ggm::TBezierSurface<double3>>(s)->getPoint(0.25, 0.5);
+        break;
+    case ggm::SurfaceType::RationalBezier:
+        result[i] = surfacePointer<ggm::TRationalBezierSurface<Double4, double3>>(s)->getPoint(0.25, 0.5);
+        break;
+    case ggm::SurfaceType::Bspline:
+        result[i] = surfacePointer<ggm::TBsplineSurface<double3>>(s)->getPoint(0.25, 0.5);
+        break;
+    case ggm::SurfaceType::RationalBspline:
+        result[i] = surfacePointer<ggm::TRationalBsplineSurface<Double4, double3>>(s)->getPoint(0.25, 0.5);
+        break;
+    default:
+        result[i] = {NAN, NAN, NAN};
+    }
+}
+
+static void checkSurfaces() {
+    using namespace caduntrim;
+    CadUntrimModel model{};
+    std::vector<ggm::SurfaceType> types;
+    std::vector<double3> expected;
+    auto add = [&](Geometry geometry, ggm::SurfaceType type, double3 point) {
+        auto i = static_cast<uint32_t>(model.faces.size());
+        model.geometry.push_back(std::move(geometry));
+        model.faces.push_back({i, identity});
+        model.tPatches.push_back({i, false, {}});
+        types.push_back(type);
+        expected.push_back(point);
+    };
+    auto surface = frame;
+    surface.a = 3;
+    add({Kind::Cylinder, surface}, ggm::SurfaceType::Cylinder, {3, 0, 1});
+    surface.b = std::atan(0.5);
+    add({Kind::Cone, surface}, ggm::SurfaceType::Cone, {3.5, 0, 1});
+    add({Kind::Sphere, surface}, ggm::SurfaceType::Sphere, {3, 0, 0});
+    surface.b = 1;
+    add({Kind::Torus, surface}, ggm::SurfaceType::Torus, {3, 0, 1});
+
+    ControlNet net{};
+    net.u = net.v = {1, 2, false, {}};
+    net.poles = {{{0, 0, 0}, 1}, {{2, 0, 0}, 1}, {{0, 3, 0}, 1}, {{2, 3, 6}, 1}};
+    for (auto kind : {Kind::BezierSurface, Kind::BSplineSurface}) {
+        bool bezier = kind == Kind::BezierSurface;
+        if (!bezier) {
+            net.u.knots = net.v.knots = {{0, 2}, {1, 2}};
+        }
+        net.poles[1].weight = net.poles[3].weight = 1;
+        add({kind, net}, bezier ? ggm::SurfaceType::Bezier : ggm::SurfaceType::Bspline, {0.5, 1.5, 0.75});
+        net.poles[1].weight = net.poles[3].weight = 3;
+        add({kind, net}, bezier ? ggm::SurfaceType::RationalBezier : ggm::SurfaceType::RationalBspline, {1, 1.5, 1.5});
+    }
+    // At u=0.25 the last span interpolates from the last pole back to the first.
+    net.u = {1, 2, true, {{-0.5, 1}, {0, 1}, {1, 1}}};
+    net.poles[1].weight = net.poles[3].weight = 1;
+    add({Kind::BSplineSurface, net}, ggm::SurfaceType::Bspline, {1.5, 1.5, 2.25});
+
+    GpuPatches gpu(model);
+    std::vector<TPatch> patches(types.size());
+    CHECK_CUDA(cudaMemcpy(patches.data(), gpu.tPatches().data(), gpu.tPatches().sizeBytes(), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < types.size(); ++i) {
+        auto s = patches[i].surface;
+        if ((s >> 60) != static_cast<uint64_t>(types[i]) || packSurface(types[i], surfacePointer(s)) != s) {
+            throw std::runtime_error("Invalid packed surface pointer or type");
+        }
+    }
+    gpu::Buffer<double3> output(types.size());
+    sampleSurfaces<<<1, static_cast<unsigned>(types.size())>>>(gpu.tPatches().data(), output.data());
+    CHECK_CUDA(cudaGetLastError());
+    std::vector<double3> points(types.size());
+    output.copyToHost(points.data());
+    for (size_t i = 0; i < types.size(); ++i) {
+        auto a = points[i];
+        auto b = expected[i];
+        if (!(std::abs(a.x - b.x) + std::abs(a.y - b.y) + std::abs(a.z - b.z) < 1e-12)) {
+            throw std::runtime_error("Incorrect device surface at index " + std::to_string(i));
+        }
+    }
+}
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
@@ -142,6 +250,7 @@ int main() {
             c.front().surface == h.front().surface) {
             throw std::runtime_error("Patch families must share the same device surface per face");
         }
+        checkSurfaces();
     }
     catch (std::exception const& e) {
         std::cerr << e.what() << '\n';
