@@ -35,15 +35,11 @@ GpuPatches::GpuPatches(CadUntrimModel const& model) {
         }
         return BernsteinMap{m_coefficients.data() + range.start, range.count};
     };
-    upload(m_cPatches, model.cPatches, [&](auto const& patch) {
-        return CPatch{map(patch.coefficients), patch.face, patch.reversed};
-    });
-    upload(m_hPatches, model.hPatches, [&](auto const& patch) {
-        return HPatch{map(patch.coefficients), patch.face, patch.reversed};
-    });
+    upload(m_cPatches, model.cPatches, [&](auto const& patch) { return CPatch{map(patch.coefficients), patch.face}; });
+    upload(m_hPatches, model.hPatches, [&](auto const& patch) { return HPatch{map(patch.coefficients), patch.face}; });
     upload(m_tPatches, model.tPatches, [](auto const& patch) {
         auto point = [](caduntrim::UV const& p) { return double2{p[0], p[1]}; };
         auto const& [p, a, b] = patch.vertices;
-        return TPatch{{point(p), point(a), point(b)}, patch.face, patch.reversed};
+        return TPatch{{point(p), point(a), point(b)}, patch.face};
     });
 }

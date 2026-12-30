@@ -31,6 +31,8 @@ static CadUntrimModel fixture() {
         {-1, 1, 1, 2, 0, 0},
         {0, -1, 1, 1, 1, 0}
     };
+    // The first two records in each family share geometry but have opposite
+    // orientations. Both must evaluate the same forward map on the device.
     model.cPatches = {{0, false, {1, 3}}, {1, true, {1, 3}}, {1, false, {8, 2}}};
     caduntrim::UV apex{model.coefficients[4][0], model.coefficients[4][1]};
     model.hPatches = {{1, false, {4, 4}, apex}, {0, true, {4, 4}, apex}, {0, false, {8, 2}, {-1, 1}}};
@@ -58,7 +60,6 @@ static caduntrim::UV reference(CadUntrimModel const& model, caduntrim::Bernstein
 
 struct Sample {
     uint32_t face;
-    bool reversed;
     double u, v;
 };
 
@@ -68,7 +69,7 @@ static __global__ void evaluate(Patch const* patches, double2 const* parameters,
     auto st = parameters[threadIdx.x];
     auto uv = patch.uv(st.x, st.y);
     static_assert(std::is_same_v<decltype(uv), double2>);
-    samples[blockIdx.x * blockDim.x + threadIdx.x] = {patch.face, patch.reversed, uv.x, uv.y};
+    samples[blockIdx.x * blockDim.x + threadIdx.x] = {patch.face, uv.x, uv.y};
 }
 
 template <class Patch, class Records, class Evaluate>
@@ -90,9 +91,9 @@ static auto check(char const* name, gpu::Buffer<Patch> const& patches, Records c
         auto const& patch = records[i];
         for (unsigned j = 0; j < count; ++j) {
             auto st = points[j];
-            auto uv = patch.reversed ? expected(patch, st.y, st.x) : expected(patch, st.x, st.y);
+            auto uv = expected(patch, st.x, st.y);
             auto result = samples[i * count + j];
-            if (result.face != patch.face || result.reversed != patch.reversed ||
+            if (result.face != patch.face ||
                 !(std::abs(result.u - uv[0]) <= tolerance && std::abs(result.v - uv[1]) <= tolerance)) {
                 std::cerr << name << '[' << i << "] sample " << j << " expected (" << uv[0] << ", " << uv[1]
                           << "), got (" << result.u << ", " << result.v << ")\n";

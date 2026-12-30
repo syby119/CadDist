@@ -2,13 +2,12 @@
 
 #include "BernsteinMap.h"
 
-// Two curved sides from a common tip. Reversal swaps s and t, preserving s+t.
+// Two curved sides from a common tip. The Bernstein parameter is s+t.
 struct CPatch {
     BernsteinMap map;
     uint32_t face;
-    bool reversed;
 
     __host__ __device__ double2 uv(double s, double t) const noexcept {
-        return map.evaluate(s + t, reversed ? s : t);
+        return map.evaluate(s + t, t);
     }
 };

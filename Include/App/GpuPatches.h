@@ -7,8 +7,9 @@
 
 struct CadUntrimModel;
 
-// Owns the device UV maps and their shared coefficient allocation. Keep this
-// object alive until all kernels using its patch arrays have completed.
+// Device maps use forward coordinates for both face orientations. Swapping
+// s and t preserves the reference triangle and its image for distance queries.
+// Keep this owner alive until all kernels using its patch arrays have completed.
 class GpuPatches {
 public:
     explicit GpuPatches(CadUntrimModel const& model);

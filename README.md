@@ -72,7 +72,11 @@ auto triangleCount = model.cPatches.size() + model.hPatches.size() + model.tPatc
 
 三种计算类型位于全局命名空间，可单独包含各自的头文件。给定参考三角形上的
 `s ≥ 0, t ≥ 0, s+t ≤ 1`，`patch.uv(s, t)` 返回 `double2`。这一步始终使用双精度，
-避免相邻的 UV 端点在单精度下重合。`reversed` 为真时，求值函数会先交换 `s,t`。
+避免相邻的 UV 端点在单精度下重合。
+
+GPU 上的三角片统一按正向参数求值。交换 `s,t` 不改变三角片覆盖的区域，因此距离计算无需保存朝向。
+CPU 文件记录保留 `reversed`。如需按 CadUntrim 的原始朝向复现某个采样点，
+当该标记为真时调用 `patch.uv(t, s)`。
 
 | 类型 | UV 域中的边界 | 正向映射 |
 | --- | --- | --- |
