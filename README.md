@@ -50,6 +50,32 @@ options.relativeTolerance = Scalar(1e-6);
 auto result = app.run(options);
 ```
 
+## 读取 CadUntrim 三角分解
+
+链接 `CadDist::Core` 后，可用 [loadCadUntrimModel](Include/App/CadUntrimLoader.h) 读取
+[CadUntrim 导出的 CADUTPCH v1 文件](https://github.com/syby119/CadUntrim/blob/16bacb8993bfb615f25d0c8e6091f83596988043/Docs/PatchFile.md)。
+读取在 CPU 上完成，无需 OCCT 或原始 BREP。文件中的几何和系数始终保留双精度。
+
+```cpp
+#include "App/CadUntrimLoader.h"
+
+auto model = loadCadUntrimModel("model.cadut");
+auto triangleCount = model.cPatches.size() + model.hPatches.size() + model.tPatches.size();
+```
+
+每个三角片的 `face` 索引指向 `model.faces`，面的 `surface` 索引指向 `model.geometry`。
+多个面可共享同一支撑曲面，各自保留按行存储的 3×4 放置矩阵 `placement`。
+
+| 数组 | UV 域中的边界 | 保存的数据 |
+| --- | --- | --- |
+| `cPatches` | 两条曲边和一条直边 | 从同一尖端出发的两条参数曲线及有向区间 |
+| `hPatches` | 一条曲边和两条直边 | 顶点和对面的参数曲线及有向区间 |
+| `tPatches` | 三条直边 | 依次为 P、A、B 的三个 UV 顶点 |
+
+C、H 的 `coefficients.start` 和 `count` 以行为单位引用 `model.coefficients` 中的 Bernstein 系数。
+顶点和系数保持正向顺序，`reversed` 为真时在求值前交换参考坐标 `s,t`。
+含 Q 或 R 四边形的文件会抛出异常，以免漏读部分模型。当前 `DistanceQueryApp` 仍以 IBrep2 为输入。
+
 ## 工具
 
 | 目标 | 用途 |
