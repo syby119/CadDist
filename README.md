@@ -86,7 +86,8 @@ CPU 文件记录保留 `reversed`。如需按 CadUntrim 的原始朝向复现某
 
 [GpuPatches](Include/App/GpuPatches.h) 将三类计算数据分别上传到设备。C、H 的
 [Bernstein 映射](Include/Geometry/BernsteinMap.h) 直接引用同一块显存中的各自系数段。
-上传后可释放 CPU 记录。所有使用这些指针的内核完成前须保留 `GpuPatches` 实例。
+上传时会按面创建双精度 GGM 曲面，并将放置矩阵应用于局部坐标系或控制点。
+同一面的三角片共享一个设备曲面。上传后可释放 CPU 记录，所有使用指针的内核完成前须保留 `GpuPatches` 实例。
 
 ```cuda
 #include "App/GpuPatches.h"
@@ -110,7 +111,26 @@ void sampleCurvedPatches(CadUntrimModel const& model) {
 }
 ```
 
-这里计算的是支撑曲面的参数坐标。三维点还需在支撑曲面上求值并应用面的放置矩阵。
+### 从 Patch 取得曲面
+
+三种 Patch 直接存储 `uint64_t surface`。高 4 位是 `ggm::SurfaceType`，低 60 位是设备地址。
+[PatchCommon.h](Include/Geometry/PatchCommon.h) 提供 CPU 和 GPU 共用的编解码函数。
+`packSurface(ptr)` 从具体曲面类的静态成员 `type` 取得类型。设备地址的高 4 位必须为零，编码时不做范围检查。
+`ggm::SurfaceType::Plane` 的值为零，因此不能用类型值判断指针是否为空。
+`surfacePointer(surface)` 返回 `void const*`。已知类型时可在内核中直接取出对应指针。
+
+```cuda
+// 需要包含 <GGM/Surface/Plane.h>
+using Plane = ggm::TPlane<double3>;
+if (surfaceType(patch.surface) == Plane::type) {
+    auto plane = surfacePointer<Plane>(patch.surface);
+    auto uv = patch.uv(s, t);
+    auto point = plane->getPoint(uv.x, uv.y);
+}
+```
+
+返回的点已在模型坐标系中。使用 GGM 圆锥面时，将 CadUntrim 的母线参数 `v` 换算成轴向高度
+`v * cos(cone->semiAngle)`。周期 B 样条按一个完整周期展开，跨周期求值时需将参数折回该周期。
 当前 `DistanceQueryApp` 仍以 IBrep2 为输入。
 
 ## 工具
