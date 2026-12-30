@@ -2,6 +2,8 @@
 #include "App/CadUntrimModel.h"
 #include "Gpu/Utility.h"
 
+#include <GGM/Surface/Plane.h>
+
 #include <array>
 #include <cmath>
 #include <iostream>
@@ -14,10 +16,16 @@
 static_assert(
     std::is_trivially_copyable_v<CPatch> && std::is_trivially_copyable_v<HPatch> &&
     std::is_trivially_copyable_v<TPatch>);
+static_assert(sizeof(CPatch) == 24 && sizeof(HPatch) == 24 && sizeof(TPatch) == 64);
+
+constexpr std::array<double, 12> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+constexpr caduntrim::AnalyticSurface frame{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, 0, 0};
 
 static CadUntrimModel fixture() {
     CadUntrimModel model{};
-    model.faces.resize(2);
+    model.geometry = {{caduntrim::Kind::Plane, frame}};
+    model.faces = {{0, identity}, {0, identity}};
+    model.faces[1].placement[11] = 1; // Same plane placed at z = 0 and z = 1.
     // A sentinel row, a rational quadratic C, a cubic H, and a linear range shared by both types.
     model.coefficients = {
         {23, 42, 1, 0, 0, 0},
@@ -59,8 +67,8 @@ static caduntrim::UV reference(CadUntrimModel const& model, caduntrim::Bernstein
 }
 
 struct Sample {
-    uint32_t face;
-    double u, v;
+    uint64_t surface;
+    double u, v, z;
 };
 
 template <class Patch>
@@ -69,7 +77,9 @@ static __global__ void evaluate(Patch const* patches, double2 const* parameters,
     auto st = parameters[threadIdx.x];
     auto uv = patch.uv(st.x, st.y);
     static_assert(std::is_same_v<decltype(uv), double2>);
-    samples[blockIdx.x * blockDim.x + threadIdx.x] = {patch.face, uv.x, uv.y};
+    auto plane = surfacePointer<ggm::TPlane<double3>>(patch.surface);
+    auto z = surfaceType(patch.surface) == ggm::SurfaceType::Plane ? plane->getPoint(uv.x, uv.y).z : NAN;
+    samples[blockIdx.x * blockDim.x + threadIdx.x] = {patch.surface, uv.x, uv.y, z};
 }
 
 template <class Patch, class Records, class Evaluate>
@@ -93,7 +103,8 @@ static auto check(char const* name, gpu::Buffer<Patch> const& patches, Records c
             auto st = points[j];
             auto uv = expected(patch, st.x, st.y);
             auto result = samples[i * count + j];
-            if (result.face != patch.face ||
+            // The two fixture planes have z equal to their face index.
+            if (result.z != patch.face ||
                 !(std::abs(result.u - uv[0]) <= tolerance && std::abs(result.v - uv[1]) <= tolerance)) {
                 std::cerr << name << '[' << i << "] sample " << j << " expected (" << uv[0] << ", " << uv[1]
                           << "), got (" << result.u << ", " << result.v << ")\n";
@@ -112,7 +123,7 @@ int main() {
     try {
         auto const model = fixture();
         GpuPatches gpu{fixture()}; // Release the upload source before any kernel reads the coefficients.
-        check("C", gpu.cPatches(), model.cPatches, [&](auto const& p, double s, double t) {
+        auto c = check("C", gpu.cPatches(), model.cPatches, [&](auto const& p, double s, double t) {
             return reference(model, p.coefficients, s + t, t);
         });
         auto h = check("H", gpu.hPatches(), model.hPatches, [&](auto const& p, double s, double t) {
@@ -121,12 +132,16 @@ int main() {
         if (h[0].u == h[1].u || h[0].v == h[1].v) {
             throw std::runtime_error("H patch lost the sub-float UV offsets from P to A");
         }
-        check("T", gpu.tPatches(), model.tPatches, [](auto const& p, double s, double t) {
+        auto t = check("T", gpu.tPatches(), model.tPatches, [](auto const& p, double s, double t) {
             auto const& [tip, a, b] = p.vertices;
             return caduntrim::UV{
                 (1 - s - t) * tip[0] + s * a[0] + t * b[0], (1 - s - t) * tip[1] + s * a[1] + t * b[1]
             };
         });
+        if (c.front().surface != t.front().surface || h.front().surface != t.back().surface ||
+            c.front().surface == h.front().surface) {
+            throw std::runtime_error("Patch families must share the same device surface per face");
+        }
     }
     catch (std::exception const& e) {
         std::cerr << e.what() << '\n';

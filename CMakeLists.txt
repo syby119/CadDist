@@ -30,6 +30,7 @@ add_library(CadDistCore STATIC
     Source/App/BrepLoader.cpp
     Source/App/CadUntrimLoader.cpp
     Source/App/GpuPatches.cpp
+    Source/App/GpuSurfaces.cpp
     Source/App/NurbsSurface.cpp
     Source/App/DistanceQuery.cpp
     Source/Distance/ModelBvh.cu

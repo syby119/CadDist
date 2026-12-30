@@ -1,12 +1,11 @@
 #pragma once
 
-#include <cuda_runtime.h>
-#include <cstdint>
+#include "PatchCommon.h"
 
 // Three straight UV edges with vertices in forward (P, A, B) order.
 struct TPatch {
     double2 vertices[3];
-    uint32_t face;
+    uint64_t surface;
 
     __host__ __device__ double2 uv(double s, double t) const noexcept {
         double p = 1 - (s + t);
