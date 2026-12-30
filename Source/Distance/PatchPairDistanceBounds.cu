@@ -168,32 +168,26 @@ static __device__ Scalar3 surfacePoint(SurfacePatchView const& patch, Scalar3 w)
 
 static __global__ void surfaceWitnessKernel(
     SurfaceDistanceWitness proposal,
-    int countA,
-    int surfacesCountA,
-    Scalar2 const* uvsA,
-    int const* indicesA,
-    NurbsSurface* const* surfacesA,
-    int countB,
-    int surfacesCountB,
-    Scalar2 const* uvsB,
-    int const* indicesB,
-    NurbsSurface* const* surfacesB,
+    ModelData modelA,
+    ModelData modelB,
     SurfaceDistanceWitness* output) {
     *output = SurfaceDistanceWitness{};
-    if (proposal.triangleA < 0 || proposal.triangleA >= countA || proposal.triangleB < 0 ||
-        proposal.triangleB >= countB || !validBary(proposal.baryA) || !validBary(proposal.baryB)) {
+    if (proposal.triangleA < 0 || proposal.triangleA >= modelA.triangleCount || proposal.triangleB < 0 ||
+        proposal.triangleB >= modelB.triangleCount || !validBary(proposal.baryA) || !validBary(proposal.baryB)) {
         return;
     }
-    int sa = indicesA[proposal.triangleA], sb = indicesB[proposal.triangleB];
-    if (sa < 0 || sa >= surfacesCountA || sb < 0 || sb >= surfacesCountB || !surfacesA[sa] || !surfacesB[sb]) {
+    int sa = modelA.triangleToSurface[proposal.triangleA];
+    int sb = modelB.triangleToSurface[proposal.triangleB];
+    if (sa < 0 || sa >= modelA.surfaceCount || sb < 0 || sb >= modelB.surfaceCount || !modelA.surfaces[sa] ||
+        !modelB.surfaces[sb]) {
         return;
     }
     SurfacePatchView a{}, b{};
-    a.surface = surfacesA[sa];
-    b.surface = surfacesB[sb];
+    a.surface = modelA.surfaces[sa];
+    b.surface = modelB.surfaces[sb];
     for (int i = 0; i < 3; ++i) {
-        a.baseUvs[i] = uvsA[3 * size_t(proposal.triangleA) + i];
-        b.baseUvs[i] = uvsB[3 * size_t(proposal.triangleB) + i];
+        a.baseUvs[i] = modelA.uvs[3 * size_t(proposal.triangleA) + i];
+        b.baseUvs[i] = modelB.uvs[3 * size_t(proposal.triangleB) + i];
         if (!finite(a.baseUvs[i]) || !finite(b.baseUvs[i])) {
             return;
         }
@@ -213,30 +207,26 @@ static __global__ void surfaceWitnessKernel(
 
 static __device__ PatchPairBoundsStatus loadPatch(
     SurfacePatchDomain const& domain,
-    int numTriangles,
-    int numSurfaces,
-    Scalar2 const* uvs,
-    int const* triangleToSurface,
-    Scalar3 const* bounds,
-    NurbsSurface* const* surfaces,
+    ModelData const& model,
     SurfacePatchView& patch,
     Scalar& deviation,
     Scalar& diameter) {
     int index = domain.baseTriangleIndex;
-    if (index < 0 || index >= numTriangles || domain.depth < 0 || domain.depth > maxSurfacePatchSubdivisionDepth ||
-        !validBary(domain.bary0) || !validBary(domain.bary1) || !validBary(domain.bary2)) {
+    if (index < 0 || index >= model.triangleCount || domain.depth < 0 ||
+        domain.depth > maxSurfacePatchSubdivisionDepth || !validBary(domain.bary0) || !validBary(domain.bary1) ||
+        !validBary(domain.bary2)) {
         return PatchPairBoundsStatus::InvalidInput;
     }
-    int surfaceIndex = triangleToSurface[index];
-    auto bound = bounds[index];
-    if (surfaceIndex < 0 || surfaceIndex >= numSurfaces || !surfaces[surfaceIndex] || !finite(bound) || bound.x < 0 ||
-        bound.y < 0 || bound.z < 0) {
+    int surfaceIndex = model.triangleToSurface[index];
+    auto bound = model.secondDerivativeBounds[index];
+    if (surfaceIndex < 0 || surfaceIndex >= model.surfaceCount || !model.surfaces[surfaceIndex] || !finite(bound) ||
+        bound.x < 0 || bound.y < 0 || bound.z < 0) {
         return PatchPairBoundsStatus::InvalidInput;
     }
-    patch.surface = surfaces[surfaceIndex];
+    patch.surface = model.surfaces[surfaceIndex];
     patch.domain = domain;
     for (int i = 0; i < 3; ++i) {
-        patch.baseUvs[i] = uvs[3 * size_t(index) + i];
+        patch.baseUvs[i] = model.uvs[3 * size_t(index) + i];
         if (!finite(patch.baseUvs[i])) {
             return PatchPairBoundsStatus::InvalidInput;
         }
@@ -264,17 +254,9 @@ static __device__ PatchPairBoundsStatus loadPatch(
                                                          : PatchPairBoundsStatus::NumericalFailure;
 }
 
-static __global__ void surfaceBoxesKernel(
-    int count,
-    int numSurfaces,
-    Scalar2 const* uvs,
-    int const* triangleToSurface,
-    Scalar3 const* bounds,
-    NurbsSurface* const* surfaces,
-    SurfacePatchBox* boxes,
-    SurfacePatchGeometry* geometry) {
+static __global__ void surfaceBoxesKernel(ModelData model, SurfacePatchBox* boxes, SurfacePatchGeometry* geometry) {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= size_t(count)) {
+    if (i >= size_t(model.triangleCount)) {
         return;
     }
     SurfacePatchDomain domain{static_cast<int>(i), 0, {0, 0}, {1, 0}, {0, 1}};
@@ -282,8 +264,7 @@ static __global__ void surfaceBoxesKernel(
     Scalar deviation;
     Scalar diameter;
     SurfacePatchBox box;
-    box.status =
-        loadPatch(domain, count, numSurfaces, uvs, triangleToSurface, bounds, surfaces, patch, deviation, diameter);
+    box.status = loadPatch(domain, model, patch, deviation, diameter);
     if (box.status == PatchPairBoundsStatus::Valid) {
         auto a = patch.points[0];
         auto b = patch.points[1];
@@ -313,14 +294,15 @@ static __global__ void surfaceBoxesKernel(
     }
 }
 
-struct ChordTriangleWitness {
+// Barycentric weights on the two patches and the score used to select them.
+// Planar and surface searches compare scores only within their own geometry.
+struct WeightedWitness {
     Scalar3 a;
     Scalar3 b;
     Scalar distance2;
 };
 
-static __device__ void
-consider(Scalar3 const* a, Scalar3 const* b, Scalar3 wa, Scalar3 wb, ChordTriangleWitness& best) {
+static __device__ void consider(Scalar3 const* a, Scalar3 const* b, Scalar3 wa, Scalar3 wb, WeightedWitness& best) {
     wa = weights(wa.y, wa.z);
     wb = weights(wb.y, wb.z);
     Scalar distance2 = ggm::norm2(ggm::minus(blend(a, wa), blend(b, wb)));
@@ -347,7 +329,7 @@ static __device__ bool projectedWeights(Scalar3 p, Scalar3 const* triangle, Scal
     return true;
 }
 
-static __device__ void pointFaceCandidates(Scalar3 const* a, Scalar3 const* b, bool swap, ChordTriangleWitness& best) {
+static __device__ void pointFaceCandidates(Scalar3 const* a, Scalar3 const* b, bool swap, WeightedWitness& best) {
     for (int i = 0; i < 3; ++i) {
         Scalar3 projected;
         if (projectedWeights(a[i], b, projected)) {
@@ -361,7 +343,7 @@ static __device__ void pointFaceCandidates(Scalar3 const* a, Scalar3 const* b, b
     }
 }
 
-static __device__ void edgeFaceCandidates(Scalar3 const* a, Scalar3 const* b, bool swap, ChordTriangleWitness& best) {
+static __device__ void edgeFaceCandidates(Scalar3 const* a, Scalar3 const* b, bool swap, WeightedWitness& best) {
     auto normal = ggm::cross(ggm::minus(b[1], b[0]), ggm::minus(b[2], b[0]));
     for (int edge = 0; edge < 3; ++edge) {
         int next = (edge + 1) % 3;
@@ -388,8 +370,8 @@ static __device__ void edgeFaceCandidates(Scalar3 const* a, Scalar3 const* b, bo
     }
 }
 
-static __device__ ChordTriangleWitness planarWitness(Scalar3 const* a, Scalar3 const* b) {
-    ChordTriangleWitness best{{1, 0, 0}, {1, 0, 0}, std::numeric_limits<Scalar>::infinity()};
+static __device__ WeightedWitness planarWitness(Scalar3 const* a, Scalar3 const* b) {
+    WeightedWitness best{{1, 0, 0}, {1, 0, 0}, std::numeric_limits<Scalar>::infinity()};
     for (int i = 0; i < 3; ++i) {
         auto v = ggm::minus(a[(i + 1) % 3], a[i]);
         Scalar v2 = ggm::norm2(v);
@@ -464,13 +446,22 @@ static __device__ Scalar separation(Scalar3 const* a, Scalar3 const* b, Scalar3 
     return divideRoundedDown(gap, normUp(axis));
 }
 
-static __device__ Scalar planarLowerBound(Scalar3 const* a, Scalar3 const* b, ChordTriangleWitness const& witness) {
+static __device__ Scalar planarLowerBound(Scalar3 const* a, Scalar3 const* b, WeightedWitness const& witness) {
     Scalar best = separation(a, b, ggm::minus(blend(b, witness.b), blend(a, witness.a)));
     best = ::fmax(best, separation(a, b, ggm::cross(ggm::minus(a[1], a[0]), ggm::minus(a[2], a[0]))));
     best = ::fmax(best, separation(a, b, ggm::cross(ggm::minus(b[1], b[0]), ggm::minus(b[2], b[0]))));
     best = ::fmax(best, separation(a, b, {1, 0, 0}));
     best = ::fmax(best, separation(a, b, {0, 1, 0}));
     return ::fmax(best, separation(a, b, {0, 0, 1}));
+}
+
+static __device__ WeightedWitness boundChords(Scalar3 const* a, Scalar3 const* b, PatchPairDistanceBounds& result) {
+    auto planar = planarWitness(a, b);
+    result.chordLowerBound = planarLowerBound(a, b, planar);
+    result.chordUpperBound = distanceUp(blend(a, planar.a), blend(b, planar.b));
+    Scalar error = addRoundedUp(result.deviationA, result.deviationB);
+    result.lowerBound = ::fmax(Scalar(0), subtractRoundedDown(result.chordLowerBound, error));
+    return planar;
 }
 
 static __device__ int fwVertex(SurfacePatchView const& patch, Scalar3 const* derivatives, Scalar3 diff) {
@@ -487,32 +478,60 @@ static __device__ int fwVertex(SurfacePatchView const& patch, Scalar3 const* der
     return vertex;
 }
 
-static __device__ bool
-improve(Scalar3 pa, Scalar3 pb, Scalar3 wa, Scalar3 wb, Scalar& bestDistance2, Scalar3& bestA, Scalar3& bestB) {
-    // This score only selects a candidate. Published bounds use basis points
-    // and directed distance arithmetic after the search has finished.
+static __device__ bool scoreCandidate(Scalar3 pa, Scalar3 pb, Scalar3 wa, Scalar3 wb, WeightedWitness& best) {
     Scalar candidate = ggm::norm2(ggm::minus(pa, pb));
     if (!finite(pa) || !finite(pb) || !::isfinite(candidate)) {
         return false;
     }
-    if (candidate < bestDistance2) {
-        bestDistance2 = candidate;
-        bestA = wa;
-        bestB = wb;
+    if (candidate < best.distance2) {
+        best = {wa, wb, candidate};
     }
     return true;
+}
+
+static __device__ int
+refineWitness(SurfacePatchView const& a, SurfacePatchView const& b, int budget, WeightedWitness& best) {
+    Scalar3 currentA = best.a;
+    Scalar3 currentB = best.b;
+    int iteration = 0;
+    for (; iteration < budget; ++iteration) {
+        auto uvA = toUv(a, baseBary(a, currentA));
+        auto uvB = toUv(b, baseBary(b, currentB));
+        Scalar3 da[3];
+        Scalar3 db[3];
+        a.surface->getDerivativesLessEqualOne(uvA.x, uvA.y, da);
+        b.surface->getDerivativesLessEqualOne(uvB.x, uvB.y, db);
+        if (!finite(da[0]) || !finite(da[1]) || !finite(da[2]) || !finite(db[0]) || !finite(db[1]) || !finite(db[2])) {
+            break;
+        }
+        // The combined derivative evaluation already computed these points.
+        // Score the current iterate here instead of evaluating it again after
+        // the previous FW step.
+        if (!scoreCandidate(da[0], db[0], currentA, currentB, best)) {
+            break;
+        }
+        auto diff = ggm::minus(da[0], db[0]);
+        auto nextA = vertexWeight(fwVertex(a, da, diff));
+        auto nextB = vertexWeight(fwVertex(b, db, ggm::mul(diff, -Scalar(1.0))));
+        Scalar step = Scalar(2.0) / (iteration + Scalar(2.0));
+        currentA = weights((1 - step) * currentA.y + step * nextA.y, (1 - step) * currentA.z + step * nextA.z);
+        currentB = weights((1 - step) * currentB.y + step * nextB.y, (1 - step) * currentB.z + step * nextB.z);
+    }
+    // The last updated iterate has not entered the next derivative evaluation.
+    if (iteration > 0) {
+        scoreCandidate(surfacePoint(a, currentA), surfacePoint(b, currentB), currentA, currentB, best);
+    }
+    return iteration;
 }
 
 static __device__ bool feasibleUpperBound(
     SurfacePatchView const& a,
     SurfacePatchView const& b,
-    ChordTriangleWitness const& planar,
+    WeightedWitness const& planar,
     int budget,
     PatchPairDistanceBounds& result) {
-    Scalar3 bestA = planar.a;
-    Scalar3 bestB = planar.b;
-    Scalar approximateDistance2 = std::numeric_limits<Scalar>::infinity();
-    if (!improve(surfacePoint(a, bestA), surfacePoint(b, bestB), bestA, bestB, approximateDistance2, bestA, bestB)) {
+    WeightedWitness best{planar.a, planar.b, std::numeric_limits<Scalar>::infinity()};
+    if (!scoreCandidate(surfacePoint(a, planar.a), surfacePoint(b, planar.b), planar.a, planar.b, best)) {
         return false;
     }
     // Cached control-point evaluations supply seeds and a fallback feasible distance.
@@ -527,48 +546,12 @@ static __device__ bool feasibleUpperBound(
                 vertexA = vertexWeight(i);
                 vertexB = vertexWeight(j);
             }
-            improve(a.points[i], b.points[j], vertexWeight(i), vertexWeight(j), approximateDistance2, bestA, bestB);
+            scoreCandidate(a.points[i], b.points[j], vertexWeight(i), vertexWeight(j), best);
         }
     }
-    Scalar3 currentA = bestA;
-    Scalar3 currentB = bestB;
-    for (int iteration = 0; iteration < budget; ++iteration) {
-        auto uvA = toUv(a, baseBary(a, currentA));
-        auto uvB = toUv(b, baseBary(b, currentB));
-        Scalar3 da[3];
-        Scalar3 db[3];
-        a.surface->getDerivativesLessEqualOne(uvA.x, uvA.y, da);
-        b.surface->getDerivativesLessEqualOne(uvB.x, uvB.y, db);
-        if (!finite(da[0]) || !finite(da[1]) || !finite(da[2]) || !finite(db[0]) || !finite(db[1]) || !finite(db[2])) {
-            break;
-        }
-        // The combined derivative evaluation already computed these points.
-        // Score the current iterate here instead of evaluating it again after
-        // the previous FW step.
-        if (!improve(da[0], db[0], currentA, currentB, approximateDistance2, bestA, bestB)) {
-            break;
-        }
-        auto diff = ggm::minus(da[0], db[0]);
-        auto nextA = vertexWeight(fwVertex(a, da, diff));
-        auto nextB = vertexWeight(fwVertex(b, db, ggm::mul(diff, -Scalar(1.0))));
-        Scalar step = Scalar(2.0) / (iteration + Scalar(2.0));
-        currentA = weights((1 - step) * currentA.y + step * nextA.y, (1 - step) * currentA.z + step * nextA.z);
-        currentB = weights((1 - step) * currentB.y + step * nextB.y, (1 - step) * currentB.z + step * nextB.z);
-        ++result.fwIterations;
-    }
-    // The last updated iterate has not entered the next derivative evaluation.
-    if (result.fwIterations > 0) {
-        improve(
-            surfacePoint(a, currentA),
-            surfacePoint(b, currentB),
-            currentA,
-            currentB,
-            approximateDistance2,
-            bestA,
-            bestB);
-    }
-    result.witnessA = baseBary(a, bestA);
-    result.witnessB = baseBary(b, bestB);
+    result.fwIterations = refineWitness(a, b, budget, best);
+    result.witnessA = baseBary(a, best.a);
+    result.witnessB = baseBary(b, best.b);
     // Approximate distances choose the candidate but never become pruning bounds.
     auto pa = deBoorPoint(*a.surface, toUv(a, result.witnessA));
     auto pb = deBoorPoint(*b.surface, toUv(b, result.witnessB));
@@ -584,21 +567,36 @@ static __device__ bool feasibleUpperBound(
     return true;
 }
 
+// Cached root pairs and freshly evaluated children use the same interval policy.
+static __device__ void finishBounds(PatchPairDistanceBounds& result, Scalar3 const* a, Scalar3 const* b) {
+    if (result.status == PatchPairBoundsStatus::Valid && result.lowerBound > result.upperBound) {
+        result.status = PatchPairBoundsStatus::NumericalFailure;
+#if !CADDIST_USE_DOUBLE
+        // A small contradiction at float resolution leaves the region unresolved.
+        // Only its feasible upper bound survives.
+        Scalar scale = 1;
+        for (int i = 0; i < 3; ++i) {
+            scale = ::fmax(scale, ::fmax(::fabs(a[i].x), ::fmax(::fabs(a[i].y), ::fabs(a[i].z))));
+            scale = ::fmax(scale, ::fmax(::fabs(b[i].x), ::fmax(::fabs(b[i].y), ::fabs(b[i].z))));
+        }
+        Scalar allowance = 128 * std::numeric_limits<Scalar>::epsilon() * scale;
+        if (result.lowerBound - result.upperBound <= allowance) {
+            result.lowerBound = 0;
+            result.status = PatchPairBoundsStatus::PrecisionLimit;
+        }
+#endif
+    }
+    if (result.status != PatchPairBoundsStatus::Valid && result.status != PatchPairBoundsStatus::PrecisionLimit) {
+        result.lowerBound = 0;
+        result.upperBound = std::numeric_limits<Scalar>::infinity();
+    }
+}
+
 static __global__ void evaluateBoundsKernel(
     int count,
     SurfacePatchPair const* pairs,
-    int numTrianglesA,
-    int numSurfacesA,
-    Scalar2 const* uvsA,
-    int const* triangleToSurfaceA,
-    Scalar3 const* boundsA,
-    NurbsSurface* const* surfacesA,
-    int numTrianglesB,
-    int numSurfacesB,
-    Scalar2 const* uvsB,
-    int const* triangleToSurfaceB,
-    Scalar3 const* boundsB,
-    NurbsSurface* const* surfacesB,
+    ModelData modelA,
+    ModelData modelB,
     PatchPairDistanceBounds* results,
     int budget,
     bool reuseQueueBounds,
@@ -630,36 +628,12 @@ static __global__ void evaluateBoundsKernel(
     }
     SurfacePatchView a;
     SurfacePatchView b;
-    result.status = loadPatch(
-        pairs[index].a,
-        numTrianglesA,
-        numSurfacesA,
-        uvsA,
-        triangleToSurfaceA,
-        boundsA,
-        surfacesA,
-        a,
-        result.deviationA,
-        result.chordDiameterA);
+    result.status = loadPatch(pairs[index].a, modelA, a, result.deviationA, result.chordDiameterA);
     if (result.status == PatchPairBoundsStatus::Valid) {
-        result.status = loadPatch(
-            pairs[index].b,
-            numTrianglesB,
-            numSurfacesB,
-            uvsB,
-            triangleToSurfaceB,
-            boundsB,
-            surfacesB,
-            b,
-            result.deviationB,
-            result.chordDiameterB);
+        result.status = loadPatch(pairs[index].b, modelB, b, result.deviationB, result.chordDiameterB);
     }
     if (result.status == PatchPairBoundsStatus::Valid) {
-        auto planar = planarWitness(a.points, b.points);
-        result.chordLowerBound = planarLowerBound(a.points, b.points, planar);
-        result.chordUpperBound = distanceUp(blend(a.points, planar.a), blend(b.points, planar.b));
-        Scalar error = addRoundedUp(result.deviationA, result.deviationB);
-        result.lowerBound = ::fmax(Scalar(0.0), subtractRoundedDown(result.chordLowerBound, error));
+        auto planar = boundChords(a.points, b.points, result);
         result.lowerBound = ::fmax(result.lowerBound, inheritedLower);
         // A region already excluded by the incumbent needs no local search.
         // Still return a control-evaluated feasible witness and retain its lower
@@ -668,30 +642,8 @@ static __global__ void evaluateBoundsKernel(
         if (!::isfinite(result.chordUpperBound) || !feasibleUpperBound(a, b, planar, searchBudget, result)) {
             result.status = PatchPairBoundsStatus::NumericalFailure;
         }
-        else if (result.lowerBound > result.upperBound) {
-            result.status = PatchPairBoundsStatus::NumericalFailure;
-#if !CADDIST_USE_DOUBLE
-            // A small contradiction at float resolution is unresolved, never
-            // repaired into a converged interval. Retain only the feasible U.
-            Scalar scale = 1;
-            for (int vertex = 0; vertex < 3; ++vertex) {
-                auto pa = a.points[vertex];
-                auto pb = b.points[vertex];
-                scale = ::fmax(scale, ::fmax(::fabs(pa.x), ::fmax(::fabs(pa.y), ::fabs(pa.z))));
-                scale = ::fmax(scale, ::fmax(::fabs(pb.x), ::fmax(::fabs(pb.y), ::fabs(pb.z))));
-            }
-            Scalar allowance = 128 * std::numeric_limits<Scalar>::epsilon() * scale;
-            if (result.lowerBound - result.upperBound <= allowance) {
-                result.lowerBound = 0;
-                result.status = PatchPairBoundsStatus::PrecisionLimit;
-            }
-#endif
-        }
     }
-    if (result.status != PatchPairBoundsStatus::Valid && result.status != PatchPairBoundsStatus::PrecisionLimit) {
-        result.lowerBound = 0;
-        result.upperBound = std::numeric_limits<Scalar>::infinity();
-    }
+    finishBounds(result, a.points, b.points);
     results[index] = result;
 }
 
@@ -708,14 +660,10 @@ static __global__ void cachedBoundsKernel(
     auto const& a = geometryA[pairs[i].a.baseTriangleIndex];
     auto const& b = geometryB[pairs[i].b.baseTriangleIndex];
     PatchPairDistanceBounds result{};
-    auto planar = planarWitness(a.points, b.points);
-    result.chordLowerBound = planarLowerBound(a.points, b.points, planar);
-    result.chordUpperBound = distanceUp(blend(a.points, planar.a), blend(b.points, planar.b));
     result.deviationA = a.deviation;
     result.deviationB = b.deviation;
-    result.lowerBound = ::fmax(
-        bounds[i].lowerBound,
-        ::fmax(Scalar(0), subtractRoundedDown(result.chordLowerBound, addRoundedUp(a.deviation, b.deviation))));
+    boundChords(a.points, b.points, result);
+    result.lowerBound = ::fmax(bounds[i].lowerBound, result.lowerBound);
     result.upperBound = std::numeric_limits<Scalar>::infinity();
     for (int va = 0; va < 3; ++va) {
         result.chordDiameterA = ::fmax(result.chordDiameterA, distanceUp(a.points[va], a.points[(va + 1) % 3]));
@@ -733,25 +681,7 @@ static __global__ void cachedBoundsKernel(
     if (!::isfinite(result.upperBound) || !::isfinite(result.lowerBound) || !::isfinite(result.chordUpperBound)) {
         result.status = PatchPairBoundsStatus::NumericalFailure;
     }
-    else if (result.lowerBound > result.upperBound) {
-        result.status = PatchPairBoundsStatus::NumericalFailure;
-#if !CADDIST_USE_DOUBLE
-        Scalar scale = 1;
-        for (int vertex = 0; vertex < 3; ++vertex) {
-            auto pa = a.points[vertex], pb = b.points[vertex];
-            scale = ::fmax(scale, ::fmax(::fabs(pa.x), ::fmax(::fabs(pa.y), ::fabs(pa.z))));
-            scale = ::fmax(scale, ::fmax(::fabs(pb.x), ::fmax(::fabs(pb.y), ::fabs(pb.z))));
-        }
-        if (result.lowerBound - result.upperBound <= 128 * std::numeric_limits<Scalar>::epsilon() * scale) {
-            result.lowerBound = 0;
-            result.status = PatchPairBoundsStatus::PrecisionLimit;
-        }
-#endif
-    }
-    if (result.status == PatchPairBoundsStatus::NumericalFailure) {
-        result.lowerBound = 0;
-        result.upperBound = std::numeric_limits<Scalar>::infinity();
-    }
+    finishBounds(result, a.points, b.points);
     bounds[i] = result;
 }
 
@@ -777,30 +707,12 @@ void reevaluateSurfaceDistanceWitness(
     ModelData const& modelB,
     SurfaceDistanceWitness* output,
     cudaStream_t stream) {
-    auto countA = modelA.triangleCount;
-    auto surfacesCountA = modelA.surfaceCount;
-    auto uvsA = modelA.uvs;
-    auto indicesA = modelA.triangleToSurface;
-    auto surfacesA = modelA.surfaces;
-    auto countB = modelB.triangleCount;
-    auto surfacesCountB = modelB.surfaceCount;
-    auto uvsB = modelB.uvs;
-    auto indicesB = modelB.triangleToSurface;
-    auto surfacesB = modelB.surfaces;
+    surfaceWitnessKernel<<<1, 1, 0, stream>>>(proposal, modelA, modelB, output);
+}
 
-    surfaceWitnessKernel<<<1, 1, 0, stream>>>(
-        proposal,
-        countA,
-        surfacesCountA,
-        uvsA,
-        indicesA,
-        surfacesA,
-        countB,
-        surfacesCountB,
-        uvsB,
-        indicesB,
-        surfacesB,
-        output);
+static bool hasPatchData(ModelData const& model) {
+    return model.triangleCount > 0 && model.surfaceCount > 0 && model.uvs && model.triangleToSurface &&
+           model.secondDerivativeBounds && model.surfaces;
 }
 
 void evaluateSurfacePatchBoxes(
@@ -808,24 +720,16 @@ void evaluateSurfacePatchBoxes(
     SurfacePatchBox* boxes,
     cudaStream_t stream,
     SurfacePatchGeometry* geometry) {
-    auto count = model.triangleCount;
-    auto numSurfaces = model.surfaceCount;
-    auto uvs = model.uvs;
-    auto triangleToSurface = model.triangleToSurface;
-    auto secondDerivativeBounds = model.secondDerivativeBounds;
-    auto surfaces = model.surfaces;
-
-    if (count < 0) {
+    if (model.triangleCount < 0) {
         throw std::invalid_argument("Invalid surface triangle box count");
     }
-    if (count == 0) {
+    if (model.triangleCount == 0) {
         return;
     }
-    if (numSurfaces <= 0 || !uvs || !triangleToSurface || !secondDerivativeBounds || !surfaces || !boxes) {
+    if (!hasPatchData(model) || !boxes) {
         throw std::invalid_argument("Missing surface triangle box input");
     }
-    surfaceBoxesKernel<<<divUp(count, 128), 128, 0, stream>>>(
-        count, numSurfaces, uvs, triangleToSurface, secondDerivativeBounds, surfaces, boxes, geometry);
+    surfaceBoxesKernel<<<divUp(model.triangleCount, 128), 128, 0, stream>>>(model, boxes, geometry);
 }
 
 void evaluatePatchPairDistanceBounds(
@@ -838,47 +742,15 @@ void evaluatePatchPairDistanceBounds(
     cudaStream_t stream,
     bool reuseQueueBounds,
     Scalar globalUpperBound) {
-    auto numTrianglesA = modelA.triangleCount;
-    auto numSurfacesA = modelA.surfaceCount;
-    auto uvsA = modelA.uvs;
-    auto triangleToSurfaceA = modelA.triangleToSurface;
-    auto secondDerivativeBoundsA = modelA.secondDerivativeBounds;
-    auto surfacesA = modelA.surfaces;
-    auto numTrianglesB = modelB.triangleCount;
-    auto numSurfacesB = modelB.surfaceCount;
-    auto uvsB = modelB.uvs;
-    auto triangleToSurfaceB = modelB.triangleToSurface;
-    auto secondDerivativeBoundsB = modelB.secondDerivativeBounds;
-    auto surfacesB = modelB.surfaces;
-
     if (count < 0 || fwIterations < 0 || std::isnan(globalUpperBound) || globalUpperBound < 0) {
         throw std::invalid_argument("Invalid pair bound evaluation budget, count or incumbent");
     }
     if (count == 0) {
         return;
     }
-    if (numTrianglesA <= 0 || numSurfacesA <= 0 || numTrianglesB <= 0 || numSurfacesB <= 0 || !pairs || !uvsA ||
-        !triangleToSurfaceA || !secondDerivativeBoundsA || !surfacesA || !uvsB || !triangleToSurfaceB ||
-        !secondDerivativeBoundsB || !surfacesB || !results) {
+    if (!hasPatchData(modelA) || !hasPatchData(modelB) || !pairs || !results) {
         throw std::invalid_argument("Missing triangle pair bound evaluation input");
     }
     evaluateBoundsKernel<<<divUp(count, 128), 128, 0, stream>>>(
-        count,
-        pairs,
-        numTrianglesA,
-        numSurfacesA,
-        uvsA,
-        triangleToSurfaceA,
-        secondDerivativeBoundsA,
-        surfacesA,
-        numTrianglesB,
-        numSurfacesB,
-        uvsB,
-        triangleToSurfaceB,
-        secondDerivativeBoundsB,
-        surfacesB,
-        results,
-        fwIterations,
-        reuseQueueBounds,
-        globalUpperBound);
+        count, pairs, modelA, modelB, results, fwIterations, reuseQueueBounds, globalUpperBound);
 }
