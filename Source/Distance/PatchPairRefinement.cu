@@ -20,6 +20,8 @@
 
 namespace cub = caddist_queue::cub;
 
+static constexpr int queueBlockSize = 128;
+
 static __device__ bool samePoint(Scalar2 a, Scalar2 b) {
     return a.x == b.x && a.y == b.y;
 }
@@ -78,16 +80,44 @@ static __device__ Scalar2 midpoint(Scalar2 a, Scalar2 b) {
     return {(a.x + b.x) * Scalar(0.5), (a.y + b.y) * Scalar(0.5)};
 }
 
-static __device__ void splitMidpoint(SurfacePatchDomain const& parent, SurfacePatchDomain* children) {
+static __device__ void writeChildren(
+    SurfacePatchPair const& pair,
+    PatchPairSplitSide side,
+    SurfacePatchPair* children,
+    PatchPairDistanceBounds* bounds = nullptr,
+    Scalar inheritedLower = 0) {
+    auto const& parent = side == PatchPairSplitSide::A ? pair.a : pair.b;
     Scalar2 m01 = midpoint(parent.bary0, parent.bary1);
     Scalar2 m12 = midpoint(parent.bary1, parent.bary2);
     Scalar2 m20 = midpoint(parent.bary2, parent.bary0);
     int depth = parent.depth + 1;
     int base = parent.baseTriangleIndex;
-    children[0] = {base, depth, parent.bary0, m01, m20};
-    children[1] = {base, depth, parent.bary1, m12, m01};
-    children[2] = {base, depth, parent.bary2, m20, m12};
-    children[3] = {base, depth, m01, m12, m20};
+    SurfacePatchDomain parts[] = {
+        {base, depth, parent.bary0, m01, m20},
+        {base, depth, parent.bary1, m12, m01},
+        {base, depth, parent.bary2, m20, m12},
+        {base, depth, m01, m12, m20}
+    };
+
+    // Only queue expansion requests pending bounds. The parent lower bound
+    // remains valid for all four children until they are evaluated.
+    PatchPairDistanceBounds pending{};
+    pending.lowerBound = inheritedLower;
+    pending.upperBound = std::numeric_limits<Scalar>::infinity();
+    pending.status = PatchPairBoundsStatus::NeedsEvaluation;
+    for (int i = 0; i < 4; ++i) {
+        auto child = pair;
+        if (side == PatchPairSplitSide::A) {
+            child.a = parts[i];
+        }
+        else {
+            child.b = parts[i];
+        }
+        children[i] = child;
+        if (bounds) {
+            bounds[i] = pending;
+        }
+    }
 }
 
 static __global__ void subdivideKernel(
@@ -110,20 +140,11 @@ static __global__ void subdivideKernel(
         return;
     }
 
-    SurfacePatchDomain parts[4];
-    splitMidpoint(side == PatchPairSplitSide::A ? parent.a : parent.b, parts);
-    for (int child = 0; child < 4; ++child) {
-        SurfacePatchPair next = parent;
-        if (side == PatchPairSplitSide::A) {
-            next.a = parts[child];
-        }
-        else {
-            next.b = parts[child];
-        }
-        children[4 * i + child] = next;
-    }
+    writeChildren(parent, side, children + 4 * i);
     decisions[i] = {side, 4};
 }
+
+enum class QueueRecordStatus : uint8_t { Invalid, Valid, PrecisionLimit };
 
 // A non-owning view of caller-allocated scratch space. Geometry and bounds
 // remain in separate Scalar-buffered arrays; only keys and indices are sorted.
@@ -133,7 +154,7 @@ struct PatchPairQueueScratch {
     ScalarBits* keys1;
     int* indices0;
     int* indices1;
-    uint8_t* valid;
+    QueueRecordStatus* status;
     Scalar* minUpper;
     int64_t* minIndex;
     void* cub;
@@ -157,7 +178,7 @@ static PatchPairQueueScratch bindScratch(void* storage, int count) {
     result.keys1 = takeBuffer<ScalarBits>(base, offset, count);
     result.indices0 = takeBuffer<int>(base, offset, count);
     result.indices1 = takeBuffer<int>(base, offset, count);
-    result.valid = takeBuffer<uint8_t>(base, offset, count);
+    result.status = takeBuffer<QueueRecordStatus>(base, offset, count);
     result.minUpper = takeBuffer<Scalar>(base, offset, 1);
     result.minIndex = takeBuffer<int64_t>(base, offset, 1);
     result.arrayBytes = (offset + 255) / 256 * 256;
@@ -208,14 +229,19 @@ static __global__ void upperKeysKernel(
     SurfacePatchPair const* pairs,
     PatchPairDistanceBounds const* bounds,
     Scalar* values,
-    uint8_t* valid) {
+    QueueRecordStatus* status) {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(count)) {
         return;
     }
-    bool good = validRecord(pairs[i], bounds[i]);
-    valid[i] = good ? (bounds[i].status == PatchPairBoundsStatus::PrecisionLimit ? 2 : 1) : 0;
-    values[i] = good ? bounds[i].upperBound : std::numeric_limits<Scalar>::infinity();
+    if (!validRecord(pairs[i], bounds[i])) {
+        status[i] = QueueRecordStatus::Invalid;
+        values[i] = std::numeric_limits<Scalar>::infinity();
+        return;
+    }
+    status[i] = bounds[i].status == PatchPairBoundsStatus::PrecisionLimit ? QueueRecordStatus::PrecisionLimit
+                                                                          : QueueRecordStatus::Valid;
+    values[i] = bounds[i].upperBound;
 }
 
 static __global__ void beginQueueKernel(
@@ -225,7 +251,7 @@ static __global__ void beginQueueKernel(
     PatchPairDistanceBounds const* bounds,
     Scalar const* minUpper,
     int64_t const* minIndex,
-    uint8_t const* valid,
+    QueueRecordStatus const* status,
     PatchPairQueueState* state) {
     auto best = state->best;
     bool noIncumbent = best.distance == std::numeric_limits<Scalar>::infinity();
@@ -240,10 +266,9 @@ static __global__ void beginQueueKernel(
     if (!noIncumbent && !validIncumbent) {
         state->status = PatchPairQueueStatus::InvalidIncumbent;
     }
-    // CUB's initial reduction value is the largest finite Scalar. If all inputs
-    // are infinity,
-    // that sentinel must not be mistaken for a real feasible solution.
-    if (count > 0 && *minIndex >= 0 && *minIndex < count && valid[*minIndex] &&
+    // When all keys are infinite, CUB may return its largest-finite sentinel.
+    // Require a matching record before accepting a new incumbent.
+    if (count > 0 && *minIndex >= 0 && *minIndex < count && status[*minIndex] != QueueRecordStatus::Invalid &&
         *minUpper == bounds[*minIndex].upperBound && *minUpper < state->best.distance) {
         int i = static_cast<int>(*minIndex);
         state->best.distance = *minUpper > 0 ? *minUpper : Scalar(0.0);
@@ -282,19 +307,19 @@ static __global__ void classifyQueueKernel(
     int count,
     SurfacePatchPair const* pairs,
     PatchPairDistanceBounds const* bounds,
-    uint8_t const* valid,
+    QueueRecordStatus const* status,
     ScalarBits* keys,
     int* indices,
     Scalar* lowerValues,
     PatchPairQueueState* state,
     Scalar distanceTolerance) {
-    using Reduce = cub::BlockReduce<PatchPairQueueCounts, 128>;
+    using Reduce = cub::BlockReduce<PatchPairQueueCounts, queueBlockSize>;
     __shared__ typename Reduce::TempStorage reduction;
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     PatchPairQueueCounts counts{};
     if (i < size_t(count)) {
-        bool good = valid[i] == 1;
-        bool precision = valid[i] == 2;
+        bool good = status[i] == QueueRecordStatus::Valid;
+        bool precision = status[i] == QueueRecordStatus::PrecisionLimit;
         bool exactPruned = good && bounds[i].lowerBound >= state->best.distance;
 #if CADDIST_USE_DOUBLE
         Scalar toleranceGap = ::nextafter(
@@ -423,23 +448,7 @@ static __global__ void expandQueueKernel(
         bounds.chordDiameterB
     };
     auto side = chooseSplittableSide(parent, metrics);
-    SurfacePatchDomain parts[4];
-    splitMidpoint(side == PatchPairSplitSide::A ? parent.a : parent.b, parts);
-    PatchPairDistanceBounds pending{};
-    pending.lowerBound = bounds.lowerBound;
-    pending.upperBound = std::numeric_limits<Scalar>::infinity();
-    pending.status = PatchPairBoundsStatus::NeedsEvaluation;
-    for (int child = 0; child < 4; ++child) {
-        auto pair = parent;
-        if (side == PatchPairSplitSide::A) {
-            pair.a = parts[child];
-        }
-        else {
-            pair.b = parts[child];
-        }
-        nextPairs[4 * i + child] = pair;
-        nextBounds[4 * i + child] = pending;
-    }
+    writeChildren(parent, side, nextPairs + 4 * i, nextBounds + 4 * i, bounds.lowerBound);
 }
 
 void subdivideSurfacePatchPairs(
@@ -455,7 +464,8 @@ void subdivideSurfacePatchPairs(
     if (count == 0) {
         return;
     }
-    subdivideKernel<<<divUp(count, 128), 128, 0, stream>>>(count, parents, metrics, children, decisions);
+    subdivideKernel<<<divUp(count, queueBlockSize), queueBlockSize, 0, stream>>>(
+        count, parents, metrics, children, decisions);
 }
 
 size_t patchPairQueueStorageBytes(int count) {
@@ -500,15 +510,23 @@ void preparePatchPairQueue(
     }
     auto scratch = bindScratch(storage, count);
     size_t tempBytes = storageBytes - scratch.arrayBytes;
-    int blocks = divUp(count, 128);
-    upperKeysKernel<<<blocks, 128, 0, stream>>>(count, pairs, bounds, scratch.values, scratch.valid);
+    int blocks = divUp(count, queueBlockSize);
+    upperKeysKernel<<<blocks, queueBlockSize, 0, stream>>>(count, pairs, bounds, scratch.values, scratch.status);
     CHECK_CUDA(
         cub::DeviceReduce::ArgMin(
             scratch.cub, tempBytes, scratch.values, scratch.minUpper, scratch.minIndex, count, stream));
     beginQueueKernel<<<1, 1, 0, stream>>>(
-        count, capacity, pairs, bounds, scratch.minUpper, scratch.minIndex, scratch.valid, state);
-    classifyQueueKernel<<<blocks, 128, 0, stream>>>(
-        count, pairs, bounds, scratch.valid, scratch.keys0, scratch.indices0, scratch.values, state, distanceTolerance);
+        count, capacity, pairs, bounds, scratch.minUpper, scratch.minIndex, scratch.status, state);
+    classifyQueueKernel<<<blocks, queueBlockSize, 0, stream>>>(
+        count,
+        pairs,
+        bounds,
+        scratch.status,
+        scratch.keys0,
+        scratch.indices0,
+        scratch.values,
+        state,
+        distanceTolerance);
     tempBytes = storageBytes - scratch.arrayBytes;
     CHECK_CUDA(cub::DeviceReduce::Min(scratch.cub, tempBytes, scratch.values, &state->lowerBound, count, stream));
     cub::DoubleBuffer<ScalarBits> keys(scratch.keys0, scratch.keys1);
@@ -518,7 +536,7 @@ void preparePatchPairQueue(
         cub::DeviceRadixSort::SortPairs(
             scratch.cub, tempBytes, keys, indices, count, 0, std::numeric_limits<ScalarBits>::digits, stream));
     finishQueueKernel<<<1, 1, 0, stream>>>(maxSplits, state);
-    permuteQueueKernel<<<blocks, 128, 0, stream>>>(
+    permuteQueueKernel<<<blocks, queueBlockSize, 0, stream>>>(
         count, pairs, bounds, indices.Current(), sortedPairs, sortedBounds, state);
 }
 
@@ -540,6 +558,6 @@ void expandPatchPairQueue(
         sortedBounds == nextBounds) {
         throw std::invalid_argument("Missing or overlapping triangle pair expansion arrays");
     }
-    expandQueueKernel<<<divUp(count, 128), 128, 0, stream>>>(
+    expandQueueKernel<<<divUp(count, queueBlockSize), queueBlockSize, 0, stream>>>(
         count, sortedPairs, sortedBounds, nextPairs, nextBounds, state);
 }
