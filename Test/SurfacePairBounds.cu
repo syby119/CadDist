@@ -156,15 +156,14 @@ __device__ static void deBoor(Double4* points, Scalar const* knots, uint32_t spa
 __device__ static double3 pointAt(ModelData model, int triangle, Scalar2 bary) {
     auto uv = uvAt(model.uvs + 3 * triangle, bary);
     auto const& surface = *model.surfaces[model.triangleToSurface[triangle]];
-    uint32_t pu = surface.getUDegree();
-    uint32_t pv = surface.getVDegree();
-    uint32_t uSpan = ggm::findKnotSpanIndex(surface.uCtrlptCnt, pu, surface.uKnots, uv.x);
-    uint32_t vSpan = ggm::findKnotSpanIndex(surface.vCtrlptCnt, pv, surface.vKnots, uv.y);
+    auto const [uCount, vCount, pu, pv] = surface.getDimensions();
+    uint32_t uSpan = ggm::findKnotSpanIndex(uCount, pu, surface.uKnots, uv.x);
+    uint32_t vSpan = ggm::findKnotSpanIndex(vCount, pv, surface.vKnots, uv.y);
     auto* uPoints = static_cast<Double4*>(alloca((size_t(pu) + pv + 2) * sizeof(Double4)));
     auto* vPoints = uPoints + pu + 1;
     for (uint32_t i = 0; i <= pu; ++i) {
         for (uint32_t j = 0; j <= pv; ++j) {
-            auto p = surface.ctrlpts[size_t(uSpan - pu + i) * surface.vCtrlptCnt + vSpan - pv + j];
+            auto p = surface.ctrlpts[size_t(uSpan - pu + i) * vCount + vSpan - pv + j];
             vPoints[j] = {double(p.x), double(p.y), double(p.z), double(p.w)};
         }
         deBoor(vPoints, surface.vKnots, vSpan, pv, uv.y);

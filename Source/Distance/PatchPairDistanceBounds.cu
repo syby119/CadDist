@@ -101,15 +101,14 @@ deBoorControls(Scalar4* points, Scalar const* knots, uint32_t span, uint32_t deg
 // Use the original homogeneous controls for bounds and final FW candidates.
 // The power-basis cache remains the inexpensive evaluator inside FW.
 static __device__ Scalar3 deBoorPoint(NurbsSurface const& surface, Scalar2 uv) {
-    uint32_t pu = surface.getUDegree();
-    uint32_t pv = surface.getVDegree();
-    uint32_t uSpan = ggm::findKnotSpanIndex(surface.uCtrlptCnt, pu, surface.uKnots, uv.x);
-    uint32_t vSpan = ggm::findKnotSpanIndex(surface.vCtrlptCnt, pv, surface.vKnots, uv.y);
+    auto const [uCount, vCount, pu, pv] = surface.getDimensions();
+    uint32_t uSpan = ggm::findKnotSpanIndex(uCount, pu, surface.uKnots, uv.x);
+    uint32_t vSpan = ggm::findKnotSpanIndex(vCount, pv, surface.vKnots, uv.y);
     auto* rows = static_cast<Scalar4*>(alloca((size_t(pu) + pv + 2) * sizeof(Scalar4)));
     auto* columns = rows + pu + 1;
     for (uint32_t i = 0; i <= pu; ++i) {
         for (uint32_t j = 0; j <= pv; ++j) {
-            columns[j] = surface.ctrlpts[size_t(uSpan - pu + i) * surface.vCtrlptCnt + vSpan - pv + j];
+            columns[j] = surface.ctrlpts[size_t(uSpan - pu + i) * vCount + vSpan - pv + j];
         }
         deBoorControls(columns, surface.vKnots, vSpan, pv, uv.y);
         rows[i] = columns[pv];
@@ -225,17 +224,15 @@ static __device__ PatchPairBoundsStatus loadPatch(
     }
     patch.surface = model.surfaces[surfaceIndex];
     patch.domain = domain;
+    auto const* s = patch.surface;
+    auto const [uCount, vCount, pu, pv] = s->getDimensions();
     for (int i = 0; i < 3; ++i) {
         patch.baseUvs[i] = model.uvs[3 * size_t(index) + i];
         if (!finite(patch.baseUvs[i])) {
             return PatchPairBoundsStatus::InvalidInput;
         }
-        auto const* s = patch.surface;
-        uint32_t uDegree = s->uKnotCnt - s->uCtrlptCnt - 1;
-        uint32_t vDegree = s->vKnotCnt - s->vCtrlptCnt - 1;
         auto uv = patch.baseUvs[i];
-        if (uv.x < s->uKnots[uDegree] || uv.x > s->uKnots[s->uCtrlptCnt] || uv.y < s->vKnots[vDegree] ||
-            uv.y > s->vKnots[s->vCtrlptCnt]) {
+        if (uv.x < s->uKnots[pu] || uv.x > s->uKnots[uCount] || uv.y < s->vKnots[pv] || uv.y > s->vKnots[vCount]) {
             return PatchPairBoundsStatus::InvalidInput;
         }
     }

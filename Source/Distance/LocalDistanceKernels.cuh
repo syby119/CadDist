@@ -213,9 +213,9 @@ static __device__ Scalar2 localWitnessBary(Scalar2 p, Scalar2 a, Scalar2 b, Scal
 }
 
 static __device__ bool validLocalUv(NurbsSurface const* surface, Scalar2 uv) {
-    return isfinite(uv.x) && isfinite(uv.y) && uv.x >= surface->uKnots[surface->getUDegree()] &&
-           uv.x <= surface->uKnots[surface->uCtrlptCnt] && uv.y >= surface->vKnots[surface->getVDegree()] &&
-           uv.y <= surface->vKnots[surface->vCtrlptCnt];
+    auto const [uCount, vCount, pu, pv] = surface->getDimensions();
+    return isfinite(uv.x) && isfinite(uv.y) && uv.x >= surface->uKnots[pu] && uv.x <= surface->uKnots[uCount] &&
+           uv.y >= surface->vKnots[pv] && uv.y <= surface->vKnots[vCount];
 }
 
 static __global__ void

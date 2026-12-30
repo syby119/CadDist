@@ -114,7 +114,7 @@ __global__ static void sampleDerivatives(
     double* maxima = &maximum.norms.x;
     double* powerMaxima = &maximum.powerNorms.x;
     int* indices = &maximum.indices.x;
-    uint32_t p = surface->getUDegree(), q = surface->getVDegree();
+    auto const [uCount, vCount, p, q] = surface->getDimensions();
     for (int sample = 0; sample < samplesPerTriangle; ++sample) {
         auto uv = sampleUV(uvs[3 * triangle], uvs[3 * triangle + 1], uvs[3 * triangle + 2], triangle, face, sample);
         double3 derivatives[3];
@@ -129,11 +129,11 @@ __global__ static void sampleDerivatives(
                 powerMaxima[derivative] = fmax(powerMaxima[derivative], norm);
             }
         }
-        uint32_t i = ggm::findKnotSpanIndex(surface->uCtrlptCnt, p, surface->uKnots, uv.x);
-        uint32_t j = ggm::findKnotSpanIndex(surface->vCtrlptCnt, q, surface->vKnots, uv.y);
+        uint32_t i = ggm::findKnotSpanIndex(uCount, p, surface->uKnots, uv.x);
+        uint32_t j = ggm::findKnotSpanIndex(vCount, q, surface->vKnots, uv.y);
         double uscale = 1 / (surface->uKnots[i + 1] - surface->uKnots[i]);
         double vscale = 1 / (surface->vKnots[j + 1] - surface->vKnots[j]);
-        size_t patchIndex = (i - p) * (surface->vCtrlptCnt - q) + (j - q);
+        size_t patchIndex = (i - p) * (vCount - q) + (j - q);
         ggm::TRationalBezierSurface<Double4, double3> patch{patches + patchIndex * (p + 1) * (q + 1), p, q};
         patch.getSecondDerivatives(
             (uv.x - surface->uKnots[i]) * uscale, (uv.y - surface->vKnots[j]) * vscale, derivatives);

@@ -76,9 +76,10 @@ NurbsSurface* createNurbsSurface(
     }
     std::vector<double> ku(uKnots, uKnots + uKnotCount);
     std::vector<double> kv(vKnots, vKnots + vKnotCount);
-    size_t pu = uKnotCount - uCount - 1;
-    size_t pv = vKnotCount - vCount - 1;
-    size_t count = (pu + 1) * (pv + 1) * (uCount - pu) * (vCount - pv);
+    NurbsSurface host;
+    CHECK_CUDA(cudaMemcpy(&host, surface.get(), sizeof(host), cudaMemcpyDeviceToHost));
+    auto const [pu, pv] = host.getDegrees();
+    size_t const count = (size_t(pu) + 1) * (pv + 1) * (uCount - pu) * (vCount - pv);
     auto coefficients = gpu::Buffer<Double4>::adopt(
         ggm::calcBsplineCoefficientMatrices(
             points.data(), uCount, vCount, ku.data(), uKnotCount, kv.data(), vKnotCount),
@@ -93,8 +94,6 @@ NurbsSurface* createNurbsSurface(
         auto c = hostCoefficients[i];
         selected[i] = {Scalar(c.x), Scalar(c.y), Scalar(c.z), Scalar(c.w)};
     }
-    NurbsSurface host;
-    CHECK_CUDA(cudaMemcpy(&host, surface.get(), sizeof(host), cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(host.coefs, selected.data(), count * sizeof(Scalar4), cudaMemcpyHostToDevice));
 #endif
     return surface.release();

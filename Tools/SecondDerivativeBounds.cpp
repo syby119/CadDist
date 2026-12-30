@@ -85,8 +85,11 @@ static bool patchInteriorBounds(Surface const& surface, double2 a, double2 b, do
     }
     typename Impl::Polygon triangle{{a.x, a.y}, {b.x, b.y}, {c.x, c.y}};
     auto box = Impl::bounds(triangle);
-    int p = int(surface.uKnotCnt - surface.uCtrlptCnt - 1);
-    int q = int(surface.vKnotCnt - surface.vCtrlptCnt - 1);
+    auto const [uCount, vCount, uDegree, vDegree] = surface.getDimensions();
+    int const p = int(uDegree);
+    int const q = int(vDegree);
+    uint32_t const uKnotCount = uCount + uDegree + 1;
+    uint32_t const vKnotCount = vCount + vDegree + 1;
     auto continuous = [](Scalar const* knots, uint32_t count, int degree, Scalar knot) {
         // A float query rounds both the UV endpoint and this equal knot to
         // exactly the same value. Do not use the one-sided simplification if
@@ -109,16 +112,16 @@ static bool patchInteriorBounds(Surface const& surface, double2 a, double2 b, do
     auto controls = std::make_unique<Control[]>(size_t(p + 1) * (q + 1));
     typename Impl::ABCBounds aggregate;
     bool found = false;
-    for (int u = p; u < int(surface.uCtrlptCnt); ++u) {
+    for (int u = p; u < int(uCount); ++u) {
         Scalar u0 = surface.uKnots[u], u1 = surface.uKnots[u + 1];
         if (u1 <= u0 || u1 < box.u0 || u0 > box.u1 ||
-            outsideAtContinuousBoundary(u0, u1, box.u0, box.u1, surface.uKnots, surface.uKnotCnt, p)) {
+            outsideAtContinuousBoundary(u0, u1, box.u0, box.u1, surface.uKnots, uKnotCount, p)) {
             continue;
         }
-        for (int v = q; v < int(surface.vCtrlptCnt); ++v) {
+        for (int v = q; v < int(vCount); ++v) {
             Scalar v0 = surface.vKnots[v], v1 = surface.vKnots[v + 1];
             if (v1 <= v0 || v1 < box.v0 || v0 > box.v1 ||
-                outsideAtContinuousBoundary(v0, v1, box.v0, box.v1, surface.vKnots, surface.vKnotCnt, q)) {
+                outsideAtContinuousBoundary(v0, v1, box.v0, box.v1, surface.vKnots, vKnotCount, q)) {
                 continue;
             }
             typename Impl::Rect cell{u0, u1, v0, v1};
@@ -128,7 +131,7 @@ static bool patchInteriorBounds(Surface const& surface, double2 a, double2 b, do
             }
             ggm::extractBezierPatch(
                 surface.ctrlpts,
-                surface.vCtrlptCnt,
+                vCount,
                 surface.uKnots,
                 p,
                 u,
@@ -219,27 +222,18 @@ std::vector<double3> computeSecondDerivativeBounds(BRepFace& face) {
     // GGM's bounds API reads host arrays directly; no GPU surface or evaluation cache is needed.
     std::vector<long double> uKnots(face.uknots.begin(), face.uknots.end());
     std::vector<long double> vKnots(face.vknots.begin(), face.vknots.end());
-    ggm::TRationalBsplineSurface<BoundsPoint4, BoundsPoint3> surface{};
-    surface.ctrlpts = homogeneous.data();
-    surface.uCtrlptCnt = uCount;
-    surface.vCtrlptCnt = vCount;
-    surface.uKnots = uKnots.data();
-    surface.vKnots = vKnots.data();
-    surface.uKnotCnt = static_cast<uint32_t>(face.uknots.size());
-    surface.vKnotCnt = static_cast<uint32_t>(face.vknots.size());
+    ggm::BsplineSurfaceDimensions const dims{uCount, vCount, face.uDegree, face.vDegree};
+    ggm::TRationalBsplineSurface<BoundsPoint4, BoundsPoint3> const surface{
+        homogeneous.data(), nullptr, uKnots.data(), vKnots.data(), dims
+    };
 
     // Equal weights cancel exactly: use GGM's polynomial overload instead of
     // building the much higher-degree rational quotient-rule numerator nets.
     bool constantWeights =
         std::all_of(face.weights.begin(), face.weights.end(), [&](double w) { return w == face.weights.front(); });
-    ggm::TBsplineSurface<BoundsPoint3> polynomial{};
-    polynomial.ctrlpts = polynomialControls.data();
-    polynomial.uCtrlptCnt = uCount;
-    polynomial.vCtrlptCnt = vCount;
-    polynomial.uKnots = uKnots.data();
-    polynomial.vKnots = vKnots.data();
-    polynomial.uKnotCnt = surface.uKnotCnt;
-    polynomial.vKnotCnt = surface.vKnotCnt;
+    ggm::TBsplineSurface<BoundsPoint3> const polynomial{
+        polynomialControls.data(), nullptr, uKnots.data(), vKnots.data(), dims
+    };
 
     std::vector<double3> bounds(face.uvs.size() / 3);
     std::atomic<size_t> failedTriangle{bounds.size()};
