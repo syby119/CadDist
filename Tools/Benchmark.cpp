@@ -2,238 +2,279 @@
 #include "Distance/PatchPairQueue.cuh"
 #include "Gpu/Buffer/Buffer.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <limits>
-#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+struct BenchmarkConfig {
+    int runs;
+    int warmups;
+    bool repeatHeavy;
+    std::vector<Options> settings;
+};
+
+static Scalar parseTolerance(std::string const& text) {
+    size_t consumed = 0;
+    double const requested = std::stod(text, &consumed);
+    if (consumed != text.size() || !std::isfinite(requested) || requested < 0 ||
+        requested > std::numeric_limits<Scalar>::max()) {
+        throw std::invalid_argument("Invalid relative tolerance");
+    }
+
+    // Rounding to float must not increase the caller's error budget.
+    Scalar tolerance = static_cast<Scalar>(requested);
+    if (static_cast<double>(tolerance) > requested) {
+        tolerance = std::nextafter(tolerance, Scalar(0));
+    }
+    if (requested > 0 && tolerance == 0) {
+        throw std::invalid_argument("Relative tolerance underflows the selected precision");
+    }
+    return tolerance;
+}
+
+static int parseLimit(std::string const& text, int minimum, char const* error) {
+    size_t consumed = 0;
+    int value = std::stoi(text, &consumed);
+    if (consumed != text.size() || value < minimum) {
+        throw std::invalid_argument(error);
+    }
+    return value;
+}
+
+static std::vector<std::string> splitList(char const* text, char const* emptyError) {
+    std::istringstream input(text);
+    std::vector<std::string> values;
+    for (std::string token; std::getline(input, token, ',');) {
+        values.push_back(token);
+    }
+    if (values.empty()) {
+        throw std::invalid_argument(emptyError);
+    }
+    return values;
+}
+
+static BenchmarkConfig parseArguments(int argc, char** argv) {
+    if (argc < 3 || argc > 10) {
+        throw std::invalid_argument(
+            "Usage: benchmark <a.ibrep2> <b.ibrep2> [runs=50] [max-iterations=1000] [warmups=2] "
+            "[capacities=adaptive] [fw-budgets=50] [repeat-heavy=1] [relative-tolerance=1e-6]");
+    }
+    int runs = argc > 3 ? std::stoi(argv[3]) : 50;
+    int warmups = argc > 5 ? std::stoi(argv[5]) : 2;
+    int repeatHeavy = argc > 8 ? std::stoi(argv[8]) : 1;
+    Options options;
+    if (argc > 4) {
+        options.maxIterations = std::stoi(argv[4]);
+    }
+    if (argc > 9) {
+        options.relativeTolerance = parseTolerance(argv[9]);
+    }
+    if (runs <= 0 || warmups < 0 || (repeatHeavy != 0 && repeatHeavy != 1)) {
+        throw std::invalid_argument("Invalid benchmark arguments");
+    }
+
+    std::vector<Options> capacities;
+    for (auto const& text : splitList(argc > 6 ? argv[6] : "adaptive", "Empty capacity list")) {
+        auto setting = options;
+        setting.adaptiveQueueCapacity = text == "adaptive";
+        if (!setting.adaptiveQueueCapacity) {
+            setting.queueCapacity = parseLimit(text, 1, "Invalid queue capacity");
+        }
+        capacities.push_back(setting);
+    }
+
+    BenchmarkConfig config{runs, warmups, repeatHeavy != 0, {}};
+    std::vector<int> budgets{options.fwIterations};
+    if (argc > 7) {
+        budgets.clear();
+        for (auto const& text : splitList(argv[7], "Empty FW budget list")) {
+            budgets.push_back(parseLimit(text, 0, "Invalid FW budget"));
+        }
+    }
+    for (auto setting : capacities) {
+        for (int budget : budgets) {
+            setting.fwIterations = budget;
+            config.settings.push_back(setting);
+        }
+    }
+    return config;
+}
+
+struct Sample {
+    Result result;
+    double wallMs;
+    double otherMs;
+    Scalar witnessDistance;
+    bool timingValid;
+    bool witnessValid;
+    bool intervalValid;
+    bool toleranceValid;
+
+    bool valid() const {
+        return result.status != DistanceStatus::InvalidInput && result.status != DistanceStatus::NumericalFailure &&
+               timingValid && witnessValid && intervalValid && toleranceValid;
+    }
+};
+
+static bool verifyWitness(Result const& r, SurfaceDistanceWitness const& witness) {
+    auto samePoint = [](Scalar3 a, Scalar3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+    constexpr auto epsilon = std::numeric_limits<Scalar>::epsilon();
+    Scalar allowance = 128 * epsilon * std::fmax(Scalar(1), std::fabs(r.upperBound));
+    double dx = double(r.pointA.x) - r.pointB.x;
+    double dy = double(r.pointA.y) - r.pointB.y;
+    double dz = double(r.pointA.z) - r.pointB.z;
+    double squared = dx * dx + dy * dy + dz * dz;
+    double squaredAllowance = 32 * epsilon * std::fmax(1.0, squared);
+    return std::isfinite(witness.distance) && std::fabs(witness.distance - r.upperBound) <= allowance &&
+           samePoint(r.pointA, witness.pointA) && samePoint(r.pointB, witness.pointB) &&
+           std::isfinite(r.distanceSquared) && std::fabs(double(r.distanceSquared) - squared) <= squaredAllowance;
+}
+
+static Sample measure(DistanceQueryApp& app, Options const& options, gpu::Buffer<SurfaceDistanceWitness, 1>& buffer) {
+    using Clock = std::chrono::steady_clock;
+    auto started = Clock::now();
+    auto r = app.run(options);
+    double wall = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+
+    // Only CPU times contribute to wall time. Reevaluate the witness outside the timed query.
+    double other = wall - double(r.localTimeMs) - double(r.globalTimeMs);
+    double allowance = 8 * std::numeric_limits<float>::epsilon() * std::fmax(1.0, wall);
+    auto validTime = [](float ms) { return std::isfinite(ms) && ms >= 0; };
+    reevaluateSurfaceDistanceWitness(r.closest, app.gpuModelA(), app.gpuModelB(), buffer.data());
+    SurfaceDistanceWitness witness;
+    buffer.copyToHost(&witness);
+    Scalar gap = r.upperBound == r.lowerBound
+                     ? Scalar(0)
+                     : std::nextafter(r.upperBound - r.lowerBound, std::numeric_limits<Scalar>::infinity());
+    return {
+        .result = r,
+        .wallMs = wall,
+        .otherMs = other,
+        .witnessDistance = witness.distance,
+        .timingValid = validTime(r.localTimeMs) && validTime(r.globalTimeMs) && validTime(r.localGpuTimeMs) &&
+                       validTime(r.globalGpuTimeMs) && std::isfinite(other) && other >= -allowance,
+        .witnessValid = verifyWitness(r, witness),
+        .intervalValid = std::isfinite(r.lowerBound) && r.lowerBound >= 0 && std::isfinite(r.upperBound) &&
+                         r.lowerBound <= r.upperBound,
+        .toleranceValid = r.status != DistanceStatus::Converged || gap <= r.distanceTolerance,
+    };
+}
+
+static void writeSample(int run, Options const& options, Sample const& sample) {
+    auto field = [](char const* key) -> std::ostream& { return std::cout << ",\"" << key << "\":"; };
+    auto number = [](Scalar value) {
+        if (std::isfinite(value)) {
+            std::cout << value;
+        }
+        else {
+            std::cout << "null";
+        }
+    };
+    auto point = [&](char const* key, Scalar3 p) {
+        field(key) << '[';
+        number(p.x);
+        std::cout << ',';
+        number(p.y);
+        std::cout << ',';
+        number(p.z);
+        std::cout << ']';
+    };
+    auto distance = [&](char const* key, Scalar value) {
+        field(key);
+        number(value);
+    };
+
+    auto const& r = sample.result;
+    std::cout << "BENCH {\"run\":" << run;
+    field("precision") << std::quoted(CADDIST_USE_DOUBLE ? "double" : "float");
+    field("status") << std::quoted(distanceStatusName(r.status));
+    field("total_ms") << r.totalTimeMs;
+    field("local_ms") << r.localTimeMs;
+    field("global_ms") << r.globalTimeMs;
+    field("wall_ms") << sample.wallMs;
+    field("timing_schema") << 2;
+    field("timing_valid") << sample.timingValid;
+    field("other_ms") << sample.otherMs;
+    field("local_cuda_ms") << r.localGpuTimeMs;
+    field("global_cuda_ms") << r.globalGpuTimeMs;
+    field("queue_capacity") << r.queueCapacity;
+    field("queue_capacity_limit") << options.queueCapacity;
+    field("global_fw_iterations") << options.fwIterations;
+    field("capacity_mode") << std::quoted(options.adaptiveQueueCapacity ? "adaptive" : "fixed");
+    field("initial_pairs") << r.initialPairCount;
+    field("active_pairs") << r.activePairCount;
+    field("initial_batches") << r.initialBatchCount;
+    field("replayed_batches") << r.replayedBatchCount;
+    field("spilled_pairs") << r.spilledPairCount;
+    field("pending_pairs") << r.pendingPairCount;
+    field("peak_resident_pairs") << r.peakResidentPairCount;
+    field("iterations") << r.iterations;
+    field("seed_accepted") << r.initialGuessAccepted;
+    field("precision_count") << r.precisionCount;
+    field("invalid_count") << r.invalidCount;
+    field("local_seed_pairs") << r.localSeedPairCount;
+    field("local_seed_pruned") << r.localSeedPrunedCount;
+    field("local_seed_evaluated") << r.localSeedEvaluatedCount;
+    field("local_input_pairs") << r.localInputPairCount;
+    field("reused_local_pairs") << r.reusedLocalPairCount;
+    field("recovered_pairs") << r.recoveredPairCount;
+    field("certified_excluded_pairs") << r.certifiedExcludedPairCount;
+    field("coverage_verified") << r.localCoverageVerified;
+    field("pruning_inherited") << r.localPruningInherited;
+    field("inherited_excluded_pairs") << r.inheritedExcludedPairCount;
+    field("triangle_a") << r.closest.triangleA;
+    field("triangle_b") << r.closest.triangleB;
+    field("bary_a") << '[' << r.closest.baryA.x << ',' << r.closest.baryA.y << ']';
+    field("bary_b") << '[' << r.closest.baryB.x << ',' << r.closest.baryB.y << ']';
+    field("witness_valid") << sample.witnessValid;
+    field("interval_valid") << sample.intervalValid;
+    field("tolerance_valid") << sample.toleranceValid;
+    field("model_scale") << r.modelScale;
+    field("relative_tolerance") << options.relativeTolerance;
+    distance("distance_tolerance", r.distanceTolerance);
+    distance("witness_distance", sample.witnessDistance);
+    field("local_failed") << r.localInitializationFailed;
+    distance("seed_distance", r.initialGuessDistance);
+    distance("initial_upper", r.initialUpperBound);
+    distance("lower", r.lowerBound);
+    distance("upper", r.upperBound);
+    distance("distance_squared", r.distanceSquared);
+    point("point_a", r.pointA);
+    point("point_b", r.pointB);
+    std::cout << "}\n" << std::flush;
+}
+
 int main(int argc, char** argv) {
     try {
-        if (argc < 3 || argc > 10) {
-            throw std::invalid_argument(
-                "Usage: benchmark <a.ibrep2> <b.ibrep2> [runs=50] [max-iterations=1000] [warmups=2] "
-                "[capacities=adaptive] [fw-budgets=50] [repeat-heavy=1] [relative-tolerance=1e-6]");
-        }
-        int runs = argc > 3 ? std::stoi(argv[3]) : 50;
-        int warmups = argc > 5 ? std::stoi(argv[5]) : 2;
-        int repeatHeavy = argc > 8 ? std::stoi(argv[8]) : 1;
-        Options options;
-        if (argc > 4) {
-            options.maxIterations = std::stoi(argv[4]);
-        }
-        if (argc > 9) {
-            std::string const text = argv[9];
-            size_t consumed = 0;
-            double const requested = std::stod(text, &consumed);
-            if (consumed != text.size() || !std::isfinite(requested) || requested < 0 ||
-                requested > std::numeric_limits<Scalar>::max()) {
-                throw std::invalid_argument("Invalid relative tolerance");
-            }
-            options.relativeTolerance = static_cast<Scalar>(requested);
-            // Keep an externally allocated error budget when narrowing to float.
-            if (static_cast<double>(options.relativeTolerance) > requested) {
-                options.relativeTolerance = std::nextafter(options.relativeTolerance, Scalar(0));
-            }
-            if (requested > 0 && options.relativeTolerance == 0) {
-                throw std::invalid_argument("Relative tolerance underflows the selected precision");
-            }
-        }
-        if (runs <= 0 || warmups < 0 || (repeatHeavy != 0 && repeatHeavy != 1)) {
-            throw std::invalid_argument("Invalid benchmark arguments");
-        }
-        struct CapacitySetting {
-            int limit;
-            bool adaptive;
-        };
-        std::vector<CapacitySetting> capacities{{options.queueCapacity, options.adaptiveQueueCapacity}};
-        if (argc > 6) {
-            capacities.clear();
-            std::istringstream input(argv[6]);
-            std::string value;
-            while (std::getline(input, value, ',')) {
-                if (value == "adaptive") {
-                    capacities.push_back({options.queueCapacity, true});
-                    continue;
-                }
-                size_t consumed = 0;
-                int capacity = std::stoi(value, &consumed);
-                if (capacity <= 0 || consumed != value.size()) {
-                    throw std::invalid_argument("Invalid queue capacity");
-                }
-                capacities.push_back({capacity, false});
-            }
-            if (capacities.empty()) {
-                throw std::invalid_argument("Empty capacity list");
-            }
-        }
-        std::vector<int> fwBudgets{options.fwIterations};
-        if (argc > 7) {
-            fwBudgets.clear();
-            std::istringstream input(argv[7]);
-            std::string value;
-            while (std::getline(input, value, ',')) {
-                size_t consumed = 0;
-                int budget = std::stoi(value, &consumed);
-                if (budget < 0 || consumed != value.size()) {
-                    throw std::invalid_argument("Invalid FW budget");
-                }
-                fwBudgets.push_back(budget);
-            }
-            if (fwBudgets.empty()) {
-                throw std::invalid_argument("Empty FW budget list");
-            }
-        }
-        struct QuerySetting {
-            CapacitySetting capacity;
-            int fwIterations;
-        };
-        std::vector<QuerySetting> settings;
-        for (auto capacity : capacities) {
-            for (int budget : fwBudgets) {
-                settings.push_back({capacity, budget});
-            }
-        }
+        auto config = parseArguments(argc, argv);
         DistanceQueryApp app(argv[1], argv[2]);
-        // Reserve each requested working set before the timed loop. This
-        // changes only allocation capacity, never the algorithm's queue limit.
-        for (auto const& setting : settings) {
-            auto reserveOptions = options;
-            reserveOptions.queueCapacity = setting.capacity.limit;
-            reserveOptions.adaptiveQueueCapacity = setting.capacity.adaptive;
-            app.reserveQueryMemory(reserveOptions);
+        for (auto const& options : config.settings) {
+            app.reserveQueryMemory(options);
         }
         gpu::Buffer<SurfaceDistanceWitness, 1> witnessBuffer;
         std::cout << std::setprecision(std::numeric_limits<Scalar>::max_digits10);
-        auto number = [](auto value) {
-            if (std::isfinite(value)) {
-                std::cout << value;
-            }
-            else {
-                std::cout << "null";
-            }
-        };
+
         bool allValid = true;
-        for (int run = -warmups; run < runs; ++run) {
-            bool heavyQuery = false;
-            // Compare query settings with one model load and alternate order to
-            // reduce cache/clock bias. All queries still start from scratch.
-            for (size_t i = 0; i < settings.size(); ++i) {
-                size_t index = (run + warmups) % 2 ? settings.size() - 1 - i : i;
-                options.queueCapacity = settings[index].capacity.limit;
-                options.adaptiveQueueCapacity = settings[index].capacity.adaptive;
-                options.fwIterations = settings[index].fwIterations;
-                auto started = std::chrono::steady_clock::now();
-                auto r = app.run(options);
-                double wall =
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-                double other = wall - double(r.localTimeMs) - double(r.globalTimeMs);
-                double timingAllowance = 8 * std::numeric_limits<float>::epsilon() * std::fmax(1.0, wall);
-                bool timingValid = std::isfinite(r.localTimeMs) && r.localTimeMs >= 0 &&
-                                   std::isfinite(r.globalTimeMs) && r.globalTimeMs >= 0 &&
-                                   std::isfinite(r.localGpuTimeMs) && r.localGpuTimeMs >= 0 &&
-                                   std::isfinite(r.globalGpuTimeMs) && r.globalGpuTimeMs >= 0 && std::isfinite(other) &&
-                                   other >= -timingAllowance;
-                reevaluateSurfaceDistanceWitness(r.closest, app.gpuModelA(), app.gpuModelB(), witnessBuffer.data());
-                SurfaceDistanceWitness witness;
-                witnessBuffer.copyToHost(&witness);
-                Scalar allowance =
-                    128 * std::numeric_limits<Scalar>::epsilon() * std::fmax(Scalar(1), std::fabs(r.upperBound));
-                double dx = double(r.pointA.x) - r.pointB.x;
-                double dy = double(r.pointA.y) - r.pointB.y;
-                double dz = double(r.pointA.z) - r.pointB.z;
-                double distanceSquared = dx * dx + dy * dy + dz * dz;
-                double squaredAllowance = 32 * std::numeric_limits<Scalar>::epsilon() * std::fmax(1.0, distanceSquared);
-                bool witnessValid = std::isfinite(witness.distance) &&
-                                    std::fabs(witness.distance - r.upperBound) <= allowance &&
-                                    r.pointA.x == witness.pointA.x && r.pointA.y == witness.pointA.y &&
-                                    r.pointA.z == witness.pointA.z && r.pointB.x == witness.pointB.x &&
-                                    r.pointB.y == witness.pointB.y && r.pointB.z == witness.pointB.z &&
-                                    std::isfinite(r.distanceSquared) &&
-                                    std::fabs(double(r.distanceSquared) - distanceSquared) <= squaredAllowance;
-                bool intervalValid = std::isfinite(r.lowerBound) && r.lowerBound >= 0 && std::isfinite(r.upperBound) &&
-                                     r.lowerBound <= r.upperBound;
-                bool converged = r.status == DistanceStatus::Converged;
-                Scalar gap = r.upperBound == r.lowerBound
-                                 ? Scalar(0)
-                                 : std::nextafter(r.upperBound - r.lowerBound, std::numeric_limits<Scalar>::infinity());
-                bool toleranceValid = !converged || gap <= r.distanceTolerance;
-                bool statusValid =
-                    r.status != DistanceStatus::InvalidInput && r.status != DistanceStatus::NumericalFailure;
-                allValid = allValid && witnessValid && intervalValid && toleranceValid && statusValid && timingValid;
-                std::cout << "BENCH {\"run\":" << run << ",\"precision\":\""
-                          << (CADDIST_USE_DOUBLE ? "double" : "float")
-                          << "\",\"status\":" << std::quoted(distanceStatusName(r.status))
-                          << ",\"total_ms\":" << r.totalTimeMs << ",\"local_ms\":" << r.localTimeMs
-                          << ",\"global_ms\":" << r.globalTimeMs << ",\"wall_ms\":" << wall
-                          << ",\"timing_schema\":2,\"timing_valid\":" << timingValid << ",\"other_ms\":" << other
-                          << ",\"local_cuda_ms\":" << r.localGpuTimeMs << ",\"global_cuda_ms\":" << r.globalGpuTimeMs
-                          << ",\"queue_capacity\":" << r.queueCapacity
-                          << ",\"queue_capacity_limit\":" << options.queueCapacity
-                          << ",\"global_fw_iterations\":" << options.fwIterations << ",\"capacity_mode\":\""
-                          << (options.adaptiveQueueCapacity ? "adaptive" : "fixed") << '"'
-                          << ",\"initial_pairs\":" << r.initialPairCount << ",\"active_pairs\":" << r.activePairCount
-                          << ",\"initial_batches\":" << r.initialBatchCount
-                          << ",\"replayed_batches\":" << r.replayedBatchCount
-                          << ",\"spilled_pairs\":" << r.spilledPairCount << ",\"pending_pairs\":" << r.pendingPairCount
-                          << ",\"peak_resident_pairs\":" << r.peakResidentPairCount
-                          << ",\"iterations\":" << r.iterations << ",\"seed_accepted\":" << r.initialGuessAccepted
-                          << ",\"precision_count\":" << r.precisionCount << ",\"invalid_count\":" << r.invalidCount
-                          << ",\"local_seed_pairs\":" << r.localSeedPairCount
-                          << ",\"local_seed_pruned\":" << r.localSeedPrunedCount
-                          << ",\"local_seed_evaluated\":" << r.localSeedEvaluatedCount
-                          << ",\"local_input_pairs\":" << r.localInputPairCount
-                          << ",\"reused_local_pairs\":" << r.reusedLocalPairCount
-                          << ",\"recovered_pairs\":" << r.recoveredPairCount
-                          << ",\"certified_excluded_pairs\":" << r.certifiedExcludedPairCount
-                          << ",\"coverage_verified\":" << r.localCoverageVerified
-                          << ",\"pruning_inherited\":" << r.localPruningInherited
-                          << ",\"inherited_excluded_pairs\":" << r.inheritedExcludedPairCount
-                          << ",\"triangle_a\":" << r.closest.triangleA << ",\"triangle_b\":" << r.closest.triangleB
-                          << ",\"bary_a\":[" << r.closest.baryA.x << ',' << r.closest.baryA.y << ']' << ",\"bary_b\":["
-                          << r.closest.baryB.x << ',' << r.closest.baryB.y << ']'
-                          << ",\"witness_valid\":" << witnessValid << ",\"interval_valid\":" << intervalValid
-                          << ",\"tolerance_valid\":" << toleranceValid << ",\"model_scale\":" << r.modelScale
-                          << ",\"relative_tolerance\":" << options.relativeTolerance << ",\"distance_tolerance\":";
-                number(r.distanceTolerance);
-                std::cout << ",\"witness_distance\":";
-                number(witness.distance);
-                std::cout << ",\"local_failed\":" << r.localInitializationFailed << ",\"seed_distance\":";
-                number(r.initialGuessDistance);
-                std::cout << ",\"initial_upper\":";
-                number(r.initialUpperBound);
-                std::cout << ",\"lower\":";
-                number(r.lowerBound);
-                std::cout << ",\"upper\":";
-                number(r.upperBound);
-                std::cout << ",\"distance_squared\":";
-                number(r.distanceSquared);
-                auto point = [&](Scalar3 p) {
-                    std::cout << '[';
-                    number(p.x);
-                    std::cout << ',';
-                    number(p.y);
-                    std::cout << ',';
-                    number(p.z);
-                    std::cout << ']';
-                };
-                std::cout << ",\"point_a\":";
-                point(r.pointA);
-                std::cout << ",\"point_b\":";
-                point(r.pointB);
-                std::cout << "}\n" << std::flush;
-                // Explicit repeat-heavy=0 retains the optional shortcut for long
-                // queries. The default completes every requested measurement.
-                heavyQuery = heavyQuery || wall > 10000;
+        for (int run = -config.warmups; run < config.runs; ++run) {
+            bool heavy = false;
+            for (auto const& options : config.settings) {
+                auto sample = measure(app, options, witnessBuffer);
+                writeSample(run, options, sample);
+                allValid = allValid && sample.valid();
+                heavy = heavy || sample.wallMs > 10'000;
             }
-            if (run >= 0 && heavyQuery && !repeatHeavy) {
+            if (run >= 0 && heavy && !config.repeatHeavy) {
                 break;
             }
+            // Alternate the order between runs to reduce cache and clock bias.
+            std::reverse(config.settings.begin(), config.settings.end());
         }
         return allValid ? 0 : 2;
     }
