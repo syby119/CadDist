@@ -252,7 +252,7 @@ CadUntrimModel decodeModel(std::span<char const> file) {
         return result;
     };
 
-    readRecords(sections[CPatches], model.cPatches, [&](Reader& in, CPatch& patch) {
+    readRecords(sections[CPatches], model.cPatches, [&](Reader& in, CPatchRecord& patch) {
         triangle(in, patch);
         patch.coefficients = coefficients(in);
         auto first = in.u32();
@@ -260,7 +260,7 @@ CadUntrimModel decodeModel(std::span<char const> file) {
         patch.first = side(in, first);
         patch.second = side(in, second);
     });
-    readRecords(sections[HPatches], model.hPatches, [&](Reader& in, HPatch& patch) {
+    readRecords(sections[HPatches], model.hPatches, [&](Reader& in, HPatchRecord& patch) {
         triangle(in, patch);
         patch.coefficients = coefficients(in);
         auto boundary = in.u32();
@@ -268,7 +268,7 @@ CadUntrimModel decodeModel(std::span<char const> file) {
         patch.apex = in.reals<2>();
         patch.boundary = side(in, boundary);
     });
-    readRecords(sections[TPatches], model.tPatches, [&](Reader& in, TPatch& patch) {
+    readRecords(sections[TPatches], model.tPatches, [&](Reader& in, TPatchRecord& patch) {
         triangle(in, patch);
         for (auto& vertex : patch.vertices) {
             vertex = in.reals<2>();
