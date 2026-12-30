@@ -1,46 +1,39 @@
 #include "LocalDistanceKernels.cuh"
 
-#include <algorithm>
 #include <bit>
-#include <limits>
 #include <stdexcept>
 
 // Rounded launch sizes and CUDA compaction counters must remain representable as int.
 static int checkedLocalSlotCount(size_t count) {
-    if (count > size_t(std::numeric_limits<int>::max()) - (localDistanceBlockSize - 1)) {
+    if (count > maxLocalSlots) {
         throw std::overflow_error("Candidate count exceeds the supported CUDA index range");
     }
     return static_cast<int>(count);
 }
 
-Bvtt LocalDistanceWorkspace::reserveFrontier(int index, size_t candidates) {
+Bvtt LocalDistanceWorkspace::Frontier::reserve(size_t candidates) {
     checkedLocalSlotCount(candidates);
-    size_t capacity = m_nodeIndicesABuffer[index].size();
+    size_t capacity = nodesA.size();
     if (candidates > capacity) {
         // Intermediate BVTT frontiers vary with parallel bound updates. Keep
         // spare capacity so nearby peaks do not repeatedly allocate and free.
         size_t rounded = std::bit_ceil(candidates);
-        size_t maxSlots = size_t(std::numeric_limits<int>::max()) - (localDistanceBlockSize - 1);
-        capacity = rounded <= maxSlots ? rounded : candidates;
+        capacity = rounded <= maxLocalSlots ? rounded : candidates;
     }
-    m_nodeIndicesABuffer[index].reallocate(capacity);
-    m_nodeIndicesBBuffer[index].reallocate(capacity);
-    m_boxDistanceSquaredBuffer[index].reallocate(capacity);
-    return {
-        m_nodeIndicesABuffer[index].data(), m_nodeIndicesBBuffer[index].data(), m_boxDistanceSquaredBuffer[index].data()
-    };
+    nodesA.reallocate(capacity);
+    nodesB.reallocate(capacity);
+    lowerBoundsSquared.reallocate(capacity);
+    return {nodesA.data(), nodesB.data(), lowerBoundsSquared.data()};
 }
 
 void LocalDistanceWorkspace::reserve(size_t candidates) {
-    checkedLocalSlotCount(4 * candidates);
-    for (int i = 0; i < 2; ++i) {
-        reserveFrontier(i, candidates);
+    if (candidates > maxCandidateCapacity) {
+        throw std::overflow_error("Candidate count exceeds the supported CUDA index range");
     }
-    m_patchLowerBoundsSquared.reallocate(std::max(m_patchLowerBoundsSquared.size(), 4 * candidates));
-}
-
-static int blockCount(int slots) {
-    return (slots + localDistanceBlockSize - 1) / localDistanceBlockSize;
+    for (auto& frontier : m_frontiers) {
+        frontier.reserve(candidates);
+    }
+    m_patchLowerBoundsSquared.reserve(4 * candidates);
 }
 
 // Descend several levels when the frontier is small. Each level produces
@@ -57,7 +50,7 @@ static int expansionDepth(int remaining, int trees, int count) {
 LocalCandidates LocalDistanceWorkspace::findCandidates(ModelData const& modelA, ModelData const& modelB) {
     try {
         int index = 0;
-        Bvtt frontier = reserveFrontier(index, 1);
+        Bvtt frontier = m_frontiers[index].reserve(1);
         int count = 1;
         int depth = 1;
         m_timer.tick();
@@ -71,10 +64,10 @@ LocalCandidates LocalDistanceWorkspace::findCandidates(ModelData const& modelA, 
             int slots = checkedLocalSlotCount(size_t(count) << (levelsA + levelsB));
 
             index ^= 1;
-            Bvtt next = reserveFrontier(index, slots);
+            Bvtt next = m_frontiers[index].reserve(slots);
             depth += levelsB;
             CHECK_CUDA(cudaMemset(m_frontierCount.data(), 0, sizeof(int)));
-            traverseBvttKernel<<<blockCount(slots), localDistanceBlockSize>>>(
+            traverseBvttKernel<<<divUp(slots, localDistanceBlockSize), localDistanceBlockSize>>>(
                 modelA, modelB, levelsA, levelsB, frontier, count, next, m_frontierCount.data(), m_witness.data());
             m_frontierCount.copyToHost(&count);
             frontier = next;
@@ -84,8 +77,8 @@ LocalCandidates LocalDistanceWorkspace::findCandidates(ModelData const& modelA, 
         // pairs skipped by FW, so refinement can apply its own verified bound.
         int slots = checkedLocalSlotCount(4 * size_t(count));
         if (slots > 0) {
-            m_patchLowerBoundsSquared.reallocate(std::max<size_t>(m_patchLowerBoundsSquared.size(), slots));
-            refineLocalCandidatesKernel<<<blockCount(slots), localDistanceBlockSize>>>(
+            m_patchLowerBoundsSquared.reserve(slots);
+            refineLocalCandidatesKernel<<<divUp(slots, localDistanceBlockSize), localDistanceBlockSize>>>(
                 modelA, modelB, frontier, slots, m_patchLowerBoundsSquared.data(), m_witness.data());
         }
 
@@ -101,10 +94,8 @@ LocalCandidates LocalDistanceWorkspace::findCandidates(ModelData const& modelA, 
     catch (...) {
         // Leave room for bounded full-domain enumeration after an allocation failure.
         LOG_CUDA(cudaDeviceSynchronize());
-        for (int i = 0; i < 2; ++i) {
-            m_nodeIndicesABuffer[i] = {};
-            m_nodeIndicesBBuffer[i] = {};
-            m_boxDistanceSquaredBuffer[i] = {};
+        for (auto& frontier : m_frontiers) {
+            frontier = {};
         }
         m_patchLowerBoundsSquared = {};
         throw;

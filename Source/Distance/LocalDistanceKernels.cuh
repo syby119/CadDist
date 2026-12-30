@@ -11,7 +11,6 @@
 #include <cmath>
 #include <limits>
 
-static constexpr int localDistanceBlockSize = 128;
 static constexpr int localFwIterationLimit = 100;
 
 static __device__ Scalar

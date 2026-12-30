@@ -8,6 +8,10 @@
 
 #include <limits>
 
+// Leave room for rounding the final launch up to a whole block.
+inline constexpr int localDistanceBlockSize = 128;
+inline constexpr size_t maxLocalSlots = size_t(std::numeric_limits<int>::max()) - (localDistanceBlockSize - 1);
+
 // Compact device proposal for block reductions. The score may come from a
 // saved float vertex, so refinement reevaluates the parameters on the surface.
 struct LocalDistanceWitness {
@@ -34,6 +38,8 @@ struct LocalCandidates {
 
 class LocalDistanceWorkspace {
 public:
+    // Each pair of leaves contains at most four triangle pairs.
+    static constexpr size_t maxCandidateCapacity = maxLocalSlots / 4;
     void reserve(size_t candidates);
 
     // DistanceQueryApp supplies OBBs for all triangles and orders the models
@@ -41,12 +47,14 @@ public:
     LocalCandidates findCandidates(ModelData const& modelA, ModelData const& modelB);
 
 private:
-    Bvtt reserveFrontier(int index, size_t candidates);
+    struct Frontier {
+        gpu::Buffer<int> nodesA, nodesB;
+        gpu::Buffer<float> lowerBoundsSquared;
+        Bvtt reserve(size_t candidates);
+    };
 
-    // Alternate input and output so growth never invalidates the current input.
-    gpu::Buffer<int> m_nodeIndicesABuffer[2];
-    gpu::Buffer<int> m_nodeIndicesBBuffer[2];
-    gpu::Buffer<float> m_boxDistanceSquaredBuffer[2];
+    // Grow only the output frontier while the traversal reads the input.
+    Frontier m_frontiers[2];
     gpu::Buffer<float> m_patchLowerBoundsSquared;
     gpu::Buffer<int, 1> m_frontierCount;
     gpu::Buffer<LocalDistanceWitnessState, 1> m_witness;
