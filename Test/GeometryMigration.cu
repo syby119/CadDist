@@ -13,9 +13,12 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -95,6 +98,37 @@ static void writePlane(
         out << "    + [" << value << ", " << 10 * value << ", " << 100 * value << "]\n";
     }
     require(bool(out), "Cannot write fixture");
+}
+
+static std::string readFixture(char const* path) {
+    std::ifstream input(path);
+    require(bool(input), "Cannot read fixture");
+    return {std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+}
+
+static void checkMalformedFaces() {
+    char const* path = "reader.ibrep2";
+    writePlane(path, 0);
+    auto original = readFixture(path);
+    auto checkRejected = [path](std::string const& contents) {
+        require(bool(std::ofstream(path) << contents), "Cannot write malformed face");
+        try {
+            loadBrepModel(path);
+        }
+        catch (std::runtime_error const&) {
+            return;
+        }
+        throw std::runtime_error("Malformed IBrep face accepted");
+    };
+
+    auto invalid = original;
+    invalid.erase(invalid.find(']'), 1);
+    checkRejected(invalid);
+    invalid = original;
+    constexpr std::string_view uvCount = "+ uvCnt: ";
+    invalid.insert(invalid.find(uvCount) + uvCount.size(), "-");
+    checkRejected(invalid);
+    checkRejected(original.substr(0, original.rfind("    + [")));
 }
 
 static void checkTrimChordError() {
@@ -396,8 +430,7 @@ static void checkLocalObbPruning() {
         std::ofstream combined(path);
         for (int i = 0; i < 3; ++i) {
             writePlane("local-obb-part.ibrep2", z, false, offsets[i], 0, 1);
-            std::ifstream input("local-obb-part.ibrep2");
-            std::string text{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+            auto text = readFixture("local-obb-part.ibrep2");
             auto replace = [&](std::string const& from, std::string const& to) {
                 auto pos = text.find(from);
                 require(pos != std::string::npos, "Missing field in local OBB fixture");
@@ -452,8 +485,7 @@ static void checkLocalObbPruning() {
         "Application did not run Local followed by a Global query with the verified witness");
     writePlane("local-invalid-uv.ibrep2", 3);
     {
-        std::ifstream input("local-invalid-uv.ibrep2");
-        std::string text{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        auto text = readFixture("local-invalid-uv.ibrep2");
         auto position = text.find("    + [2, -1]", text.find("+ uvs:"));
         require(position != std::string::npos, "Missing UV in invalid-input fixture");
         text.replace(position, std::string("    + [2, -1]").size(), "    + [999, -1]");
@@ -603,6 +635,7 @@ static void checkObbCoverage(std::vector<BRepFace> const& faces) {
 int main(int argc, char** argv) {
     try {
         require(argc == 2, "Pass the repository data directory");
+        checkMalformedFaces();
         for (auto name : {"spin1.ibrep2", "spin2.ibrep2"}) {
             auto faces = loadBrepModel(std::filesystem::path(argv[1]) / name);
             require(!faces.empty(), "Empty sample model");
@@ -654,8 +687,7 @@ int main(int argc, char** argv) {
             near(app.run().distanceSquared, 9);
         }
         // Geometry parsing preserves missing OBBs; the application must reject them.
-        std::ifstream input("plane-a.ibrep2");
-        std::string withoutBoxes{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        auto withoutBoxes = readFixture("plane-a.ibrep2");
         auto start = withoutBoxes.find("+ obbs:");
         withoutBoxes.erase(start, withoutBoxes.find("+ Points:", start) - start);
         {
@@ -696,20 +728,23 @@ int main(int argc, char** argv) {
         // face 0, so a stale triangle-to-surface order would produce the wrong distance.
         writePlane("plane-extra.ibrep2", 7, false, -100, 10, 8);
         {
-            std::ifstream first("plane-b.ibrep2"), second("plane-extra.ibrep2");
-            std::string text{std::istreambuf_iterator<char>{second}, std::istreambuf_iterator<char>{}};
+            auto text = readFixture("plane-extra.ibrep2");
             auto tag = text.find("+ tag: 0");
             text.replace(tag, std::string("+ tag: 0").size(), "+ tag: 1");
             std::ofstream combined("plane-multiface.ibrep2");
-            combined << first.rdbuf() << text;
+            combined << text << readFixture("plane-b.ibrep2");
         }
         {
+            auto faces = loadBrepModel("plane-multiface.ibrep2");
+            require(
+                faces.size() == 2 && faces[0].positions.size() == 12 && faces[1].positions.size() == 24,
+                "Faces must be indexed by tag even when stored in reverse order");
             DistanceQueryApp swappedApp("plane-multiface.ibrep2", "plane-a.ibrep2");
             require(
                 swappedApp.gpuModelA().triangleCount == 4 && swappedApp.gpuModelB().triangleCount == 12,
                 "Model swap did not occur");
             checkTriangleUpload(swappedApp, true, loadBrepModel("plane-a.ibrep2"));
-            checkTriangleUpload(swappedApp, false, loadBrepModel("plane-multiface.ibrep2"));
+            checkTriangleUpload(swappedApp, false, faces);
             near(swappedApp.run().distanceSquared, 9);
         }
         // One root/leaf and odd triangle counts exercise exact allocations and automatic destruction.
