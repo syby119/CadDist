@@ -254,8 +254,8 @@ int main() {
             timer.tick(stream.get());
             CHECK_CUDA(cudaErrorInvalidValue);
         }
-        catch (std::runtime_error const&) {
-            caught = true;
+        catch (gpu::CudaError const& error) {
+            caught = error.code() == cudaErrorInvalidValue;
         }
         require(caught, "CUDA exception did not unwind through timer cleanup");
         CHECK_CUDA(cudaGetLastError());

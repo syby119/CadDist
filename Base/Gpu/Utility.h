@@ -27,6 +27,20 @@ constexpr auto divUp(T x, U y) {
 
 namespace gpu {
 
+class CudaError : public std::runtime_error {
+public:
+    CudaError(cudaError_t status, char const* message)
+        : std::runtime_error(message)
+        , m_code(status) {}
+
+    cudaError_t code() const noexcept {
+        return m_code;
+    }
+
+private:
+    cudaError_t m_code;
+};
+
 inline void logCudaErrorImpl(cudaError_t status, char const* call, char const* file, uint32_t line) {
     if (status != cudaSuccess) {
         std::fprintf(
@@ -47,7 +61,7 @@ inline void checkCudaImpl(cudaError_t status, char const* call, char const* file
         char message[256];
         std::snprintf(
             message, sizeof(message), "CUDA runtime error(%d): %s", static_cast<int>(status), cudaGetErrorName(status));
-        throw std::runtime_error(message);
+        throw CudaError(status, message);
     }
 }
 
