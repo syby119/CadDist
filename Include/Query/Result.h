@@ -39,7 +39,7 @@ inline char const* distanceStatusName(DistanceStatus status) noexcept {
 
 // The interval covers the saved UV triangles on the NURBS surfaces.
 // IBrep2 does not encode the original trim curves.
-struct MixResult {
+struct Result {
     // Squared separation of the returned surface points. The point pair is
     // unordered with respect to the original input files.
     Scalar distanceSquared = std::numeric_limits<Scalar>::infinity();
@@ -81,21 +81,21 @@ struct MixResult {
     Scalar initialGuessDistance = std::numeric_limits<Scalar>::infinity();
     Scalar initialUpperBound = std::numeric_limits<Scalar>::infinity();
 
-    // Kept for existing benchmark readers. Mix never submits a separate shortlist.
+    // Kept for existing benchmark readers. No separate shortlist is submitted.
     uint64_t localSeedPairCount = 0;
     uint64_t localSeedPrunedCount = 0;
     uint64_t localSeedEvaluatedCount = 0;
 
     uint64_t localInputPairCount = 0;
     uint64_t reusedLocalPairCount = 0;
-    uint64_t recoveredPairCount = 0; // Legacy complement counter, always zero for Mix.
+    uint64_t recoveredPairCount = 0; // Legacy complement counter, always zero.
     uint64_t certifiedExcludedPairCount = 0;
     bool localCoverageVerified = false;
     bool localPruningInherited = false;
     uint64_t inheritedExcludedPairCount = 0;
 
-    // CPU steady-clock milliseconds. Mix fills Local and adds the two disjoint
-    // stage intervals; application logging and dispatch are outside their sum.
+    // CPU steady-clock milliseconds. The total sums the two stage intervals
+    // and excludes application logging and dispatch.
     float localTimeMs = 0;
     float globalTimeMs = 0;
     // CUDA-event intervals are separate diagnostics and must not be added to

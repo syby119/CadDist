@@ -14,8 +14,8 @@ struct ModelPatches {
     std::vector<int> triangleToSurface;
 };
 
-// Upload all triangle attributes in the same BVH order. Mix requires an OBB
-// and a derivative bound for every patch, checked while assembling the model.
+// Upload all triangle attributes in the same BVH order. Model assembly checks
+// that every patch has an OBB and a derivative bound.
 void buildModelBvh(ModelPatches const& patches, ModelData& model);
 
 // The high bit of a one-based heap index marks the root. Each remaining

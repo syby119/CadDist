@@ -103,11 +103,11 @@ static void checkTrimChordError() {
     writePlane("chord.ibrep2", 0, false, 0, 0, 1);
     writePlane("target.ibrep2", 0, false, 0, 0, 4, 3);
     DistanceQueryApp app("chord.ibrep2", "target.ibrep2");
-    auto const result = app.runMix();
+    auto const result = app.run();
     require(
         result.status == DistanceStatus::Converged && result.lowerBound <= 2 && result.upperBound >= 2 &&
             result.upperBound - result.lowerBound <= result.distanceTolerance,
-        "Mix did not enclose the distance to the stored triangle");
+        "Query interval did not enclose the distance to the stored triangle");
 
     // Suppose the (0,0) -> (1,1) edge was originally the quadratic
     // (t, 4t - 3t^2), 0 <= t <= 1. Its highest point occurs at t=2/3.
@@ -227,11 +227,11 @@ static void checkWorkspaceReuse() {
     DistanceQueryApp app("workspace-a.ibrep2", "workspace-b.ibrep2");
     for (int repeat = 0; repeat < 3; ++repeat) {
         for (int capacity : {1, 4, 4096}) {
-            MixOptions options;
+            Options options;
             options.queueCapacity = capacity;
             options.adaptiveQueueCapacity = false;
             auto started = std::chrono::steady_clock::now();
-            auto result = app.runMix(options);
+            auto result = app.run(options);
             checkPointPair(result.distanceSquared, result.pointA, result.pointB);
             require(result.upperBound == result.closest.distance, "Published upper bound is stale");
             double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -245,7 +245,7 @@ static void checkWorkspaceReuse() {
                 "Stage wall times do not form disjoint intervals inside the complete query");
             require(
                 !result.localInitializationFailed && result.initialGuessAccepted && result.localPruningInherited,
-                "Mix lost the local witness or candidate cover");
+                "Query lost the local witness or candidate cover");
             require(
                 result.status == DistanceStatus::Converged && std::abs(result.closest.distance - 3) < 1e-4 &&
                     result.lowerBound <= result.closest.distance &&
@@ -254,11 +254,11 @@ static void checkWorkspaceReuse() {
                 "Queue-capacity change reused stale search state");
         }
     }
-    MixOptions larger;
+    Options larger;
     larger.queueCapacity = 262145;
     larger.adaptiveQueueCapacity = false;
     app.reserveQueryMemory(larger, (1u << 20) + 1);
-    for (auto const& result : {app.runMix(larger), app.runMix()}) {
+    for (auto const& result : {app.run(larger), app.run()}) {
         require(
             result.status == DistanceStatus::Converged && std::abs(result.closest.distance - 3) < 1e-4 &&
                 result.lowerBound <= result.closest.distance &&
@@ -266,7 +266,7 @@ static void checkWorkspaceReuse() {
                 result.closest.triangleA >= 0 && result.closest.triangleB >= 0,
             "Workspace growth or a smaller subsequent query changed the result");
     }
-    require(std::abs(app.runMix().distanceSquared - 9) < 1e-4, "Workspace growth changed the Mix distance");
+    require(std::abs(app.run().distanceSquared - 9) < 1e-4, "Workspace growth changed the distance");
     larger.queueCapacity = 0;
     bool rejected = false;
     try {
@@ -276,7 +276,7 @@ static void checkWorkspaceReuse() {
         rejected = true;
     }
     require(rejected, "Invalid workspace reservation was accepted");
-    require(std::abs(app.runMix().distanceSquared - 9) < 1e-4, "Invalid reservation invalidated the application");
+    require(std::abs(app.run().distanceSquared - 9) < 1e-4, "Invalid reservation invalidated the application");
 }
 
 static void checkUnequalTreeDepths() {
@@ -298,7 +298,7 @@ static void checkUnequalTreeDepths() {
         require(!seen[16 * a + b], "BVTT produced duplicate leaf pairs");
         seen[16 * a + b] = true;
     }
-    auto result = app.runMix();
+    auto result = app.run();
     require(
         result.status == DistanceStatus::Converged && result.localInputPairCount == 3 * 19,
         "Unequal leaf sizes lost real pairs or included padding");
@@ -312,10 +312,10 @@ static void checkLocalBlockReduction() {
     writePlane("local-block-a.ibrep2", 0, false, 0, 0, 17);
     writePlane("local-block-b.ibrep2", 3, false, 0, 0, 19);
     DistanceQueryApp app("local-block-a.ibrep2", "local-block-b.ibrep2");
-    auto mixed = app.runMix();
-    near(mixed.distanceSquared, 9);
+    auto const baseline = app.run();
+    near(baseline.distanceSquared, 9);
     require(
-        mixed.status == DistanceStatus::Converged && mixed.localInputPairCount == 17 * 19,
+        baseline.status == DistanceStatus::Converged && baseline.localInputPairCount == 17 * 19,
         "Frontier lost real pairs or counted padding lanes");
 
     // Start with a tiny allocation so both ping-pong frontiers must grow.
@@ -368,7 +368,7 @@ static void checkLocalBlockReduction() {
     // actual decrease of the shared incumbent, rather than just retaining it.
     writePlane("local-block-interior.ibrep2", 3, false, 0.3, 0, 19);
     DistanceQueryApp interior("local-block-a.ibrep2", "local-block-interior.ibrep2");
-    auto seeded = interior.runMix();
+    auto seeded = interior.run();
     require(
         seeded.initialGuessAccepted && seeded.initialGuessDistance >= 3 && seeded.initialGuessDistance < 3.001 &&
             seeded.initialUpperBound == seeded.initialGuessDistance && std::abs(seeded.distanceSquared - 9) < 1e-4,
@@ -380,7 +380,7 @@ static void checkLocalBlockReduction() {
     double z = 3 - 1e-8;
     writePlane("local-block-double.ibrep2", z, false, 0, 0, 19);
     DistanceQueryApp precise("local-block-a.ibrep2", "local-block-double.ibrep2");
-    result = precise.runMix();
+    result = precise.run();
     require(
         result.initialGuessAccepted && std::abs(result.initialGuessDistance - z) < 1e-12 &&
             std::abs(result.distanceSquared - z * z) < 1e-12 && result.distanceSquared < 9,
@@ -427,7 +427,7 @@ static void checkLocalObbPruning() {
     require(
         local.initialGuess.triangleA == 2 && local.initialGuess.triangleB == 2,
         "Candidate generation lost the best vertex pair after BVH reordering");
-    auto mixed = app.runMix();
+    auto result = app.run();
     AlignedBox rootA, rootB;
     checkCuda(cudaMemcpy(&rootA, modelA.bvh + 1, sizeof(rootA), cudaMemcpyDeviceToHost));
     checkCuda(cudaMemcpy(&rootB, modelB.bvh + 1, sizeof(rootB), cudaMemcpyDeviceToHost));
@@ -439,15 +439,15 @@ static void checkLocalObbPruning() {
     };
     double expectedScale = std::max(diagonal(rootA), diagonal(rootB));
     require(
-        mixed.distanceTolerance > 0 && std::abs(double(mixed.modelScale) - expectedScale) <=
-                                           8 * std::numeric_limits<Scalar>::epsilon() * expectedScale,
-        "Application tolerance did not use the original BVH roots in Mix");
+        result.distanceTolerance > 0 && std::abs(double(result.modelScale) - expectedScale) <=
+                                            8 * std::numeric_limits<Scalar>::epsilon() * expectedScale,
+        "Application tolerance did not use the original BVH roots");
     require(
-        mixed.initialGuessAccepted && mixed.initialGuessDistance == 3 && mixed.closest.distance == 3 &&
-            mixed.localTimeMs >= 0 && mixed.queueCapacity == 262144 && mixed.totalTimeMs >= mixed.globalTimeMs &&
-            mixed.localInputPairCount > 0 && mixed.reusedLocalPairCount == mixed.initialPairCount &&
-            mixed.localPruningInherited &&
-            mixed.inheritedExcludedPairCount + mixed.initialPairCount ==
+        result.initialGuessAccepted && result.initialGuessDistance == 3 && result.closest.distance == 3 &&
+            result.localTimeMs >= 0 && result.queueCapacity == 262144 && result.totalTimeMs >= result.globalTimeMs &&
+            result.localInputPairCount > 0 && result.reusedLocalPairCount == result.initialPairCount &&
+            result.localPruningInherited &&
+            result.inheritedExcludedPairCount + result.initialPairCount ==
                 uint64_t(modelA.triangleCount) * modelB.triangleCount,
         "Application did not run Local followed by a Global query with the verified witness");
     writePlane("local-invalid-uv.ibrep2", 3);
@@ -461,7 +461,7 @@ static void checkLocalObbPruning() {
         output << text;
     }
     DistanceQueryApp invalid("local-obb-a.ibrep2", "local-invalid-uv.ibrep2");
-    auto rejected = invalid.runMix();
+    auto rejected = invalid.run();
     require(
         rejected.status == DistanceStatus::InvalidInput && !rejected.initialGuessAccepted,
         "Local warm start evaluated invalid UVs before Global could report invalid input");
@@ -651,7 +651,7 @@ int main(int argc, char** argv) {
             DistanceQueryApp app("plane-a.ibrep2", "plane-b.ibrep2");
             checkTriangleUpload(app, true, loadBrepModel("plane-a.ibrep2"));
             checkTriangleUpload(app, false, faces);
-            near(app.runMix().distanceSquared, 9);
+            near(app.run().distanceSquared, 9);
         }
         // Geometry parsing preserves missing OBBs; the application must reject them.
         std::ifstream input("plane-a.ibrep2");
@@ -685,7 +685,7 @@ int main(int argc, char** argv) {
         // exercising FW refinement rather than only evaluating a stationary point.
         writePlane("plane-offset.ibrep2", 3, false, 3);
         DistanceQueryApp offsetApp("plane-a.ibrep2", "plane-offset.ibrep2");
-        auto offsetResult = offsetApp.runMix();
+        auto offsetResult = offsetApp.run();
         require(
             offsetResult.initialGuessAccepted && std::abs(offsetResult.initialGuessDistance - std::sqrt(10.0)) < 1e-4 &&
                 std::abs(offsetResult.distanceSquared - 10) < 1e-4,
@@ -710,19 +710,19 @@ int main(int argc, char** argv) {
                 "Model swap did not occur");
             checkTriangleUpload(swappedApp, true, loadBrepModel("plane-a.ibrep2"));
             checkTriangleUpload(swappedApp, false, loadBrepModel("plane-multiface.ibrep2"));
-            near(swappedApp.runMix().distanceSquared, 9);
+            near(swappedApp.run().distanceSquared, 9);
         }
         // One root/leaf and odd triangle counts exercise exact allocations and automatic destruction.
         writePlane("plane-single.ibrep2", 0, false, 0, 0, 1);
         writePlane("plane-odd.ibrep2", 3, false, 0, 1, 3);
         {
             DistanceQueryApp app("plane-single.ibrep2", "plane-single.ibrep2");
-            near(app.runMix().distanceSquared, 0);
+            near(app.run().distanceSquared, 0);
         }
         {
             DistanceQueryApp app("plane-single.ibrep2", "plane-odd.ibrep2");
             checkTriangleUpload(app, false, loadBrepModel("plane-odd.ibrep2"));
-            near(app.runMix().distanceSquared, 9);
+            near(app.run().distanceSquared, 9);
         }
         // A constructor failing after allocating the first model must clean up partial allocations.
         bool failed = false;
@@ -735,7 +735,7 @@ int main(int argc, char** argv) {
         require(failed, "Construction with a missing model did not fail");
         {
             DistanceQueryApp app("plane-odd.ibrep2", "plane-single.ibrep2");
-            near(app.runMix().distanceSquared, 9);
+            near(app.run().distanceSquared, 9);
             // Exercise destruction during stack unwinding after successful construction.
             struct Unwind {};
             try {
@@ -744,10 +744,10 @@ int main(int argc, char** argv) {
             }
             catch (Unwind const&) {
             }
-            near(app.runMix().distanceSquared, 9);
+            near(app.run().distanceSquared, 9);
         }
         // The other live instance must survive all allocations, queries and cleanup above.
-        offsetResult = offsetApp.runMix();
+        offsetResult = offsetApp.run();
         require(
             std::isfinite(offsetResult.distanceSquared) && std::abs(offsetResult.distanceSquared - 10) < 1e-4,
             "Independent query data was invalidated by another instance");

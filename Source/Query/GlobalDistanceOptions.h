@@ -1,13 +1,13 @@
 #pragma once
 
 #include "LocalCandidateView.h"
-#include "Query/MixOptions.h"
+#include "Query/Options.h"
 #include "Query/SurfaceDistanceWitness.h"
 
 #include <optional>
 
-// Private handoff between the two stages of Mix.
-struct GlobalDistanceOptions : MixOptions {
+// Private handoff from candidate generation to refinement.
+struct GlobalDistanceOptions : Options {
     // Optional device pointers to the original model BVH roots (not the arrays).
     // Supply both or neither. They define only the tolerance scale, independently
     // of derivative padding; Global still computes its own regional bounds.

@@ -25,5 +25,5 @@ if(CADDIST_BUILD_OBB_TOOL)
     endif()
 endif()
 
-caddist_executable(benchmarkMix BenchmarkMix.cpp)
-target_include_directories(benchmarkMix PRIVATE "${PROJECT_SOURCE_DIR}/Source")
+caddist_executable(benchmark Benchmark.cpp)
+target_include_directories(benchmark PRIVATE "${PROJECT_SOURCE_DIR}/Source")

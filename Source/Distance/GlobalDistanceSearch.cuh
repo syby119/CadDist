@@ -23,7 +23,7 @@ public:
     GlobalDistanceSearch(GlobalDistanceSearch const&) = delete;
     GlobalDistanceSearch& operator=(GlobalDistanceSearch const&) = delete;
 
-    MixResult run();
+    Result run();
 
 private:
     // Model descriptors copy pointers; model arrays, options and workspace outlive this search.
@@ -34,7 +34,7 @@ private:
     GlobalDistanceWorkspace& m_workspace;
 
     // Published interval, witness and query statistics.
-    MixResult m_result;
+    Result m_result;
 
     // finish() has synchronized feedback; exceptional cleanup must still drain the stream.
     bool m_completed = false;
@@ -119,7 +119,7 @@ private:
     bool enumerateInitialPairs();
     void prepareResidentQueue();
     bool scanInitialPages();
-    MixResult refineRegions();
+    Result refineRegions();
 
     // Initial geometry hierarchy and implicit candidate-page generation.
     void buildTargetHierarchy();
@@ -143,6 +143,6 @@ private:
     void uploadPendingRecords(int length);
 
     // Publish a verified witness and stop, or drain pending work after an exception.
-    MixResult finish(DistanceStatus status);
+    Result finish(DistanceStatus status);
     void release() noexcept;
 };

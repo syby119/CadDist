@@ -4,7 +4,7 @@
 
 #include <limits>
 
-struct MixOptions {
+struct Options {
     // Maximum distance error divided by the larger model root-box diagonal.
     Scalar relativeTolerance = Scalar(1e-6);
 

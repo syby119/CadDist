@@ -341,11 +341,11 @@ static void invalidTest() {
     records[2].lowerBound = std::numeric_limits<Scalar>::quiet_NaN();
     records[3].deviationA = -1;
     records[4] = bounds(4, 0, 0);
-    auto mixed = run(pairs, records, 20);
+    auto invalid = run(pairs, records, 20);
     require(
-        mixed.state.status == PatchPairQueueStatus::InvalidBounds && mixed.state.best.distance == 0 &&
-            mixed.state.invalidCount == 4 && mixed.state.activeCount == 4 && mixed.state.splitCount == 0 &&
-            mixed.state.lowerBound == 0,
+        invalid.state.status == PatchPairQueueStatus::InvalidBounds && invalid.state.best.distance == 0 &&
+            invalid.state.invalidCount == 4 && invalid.state.activeCount == 4 && invalid.state.splitCount == 0 &&
+            invalid.state.lowerBound == 0,
         "Invalid records were pruned or a zero gap hid an error");
     PatchPairQueueState invalidIncumbent;
     invalidIncumbent.best.distance = std::numeric_limits<Scalar>::quiet_NaN();
@@ -363,12 +363,12 @@ static void toleranceRetirementTest() {
             all.state.retiredLowerBound == Scalar(9.25) && all.state.lowerBound == Scalar(9.25) &&
             all.state.best.distance == 10,
         "All-retired queue lost its true lower envelope");
-    auto mixed =
+    auto partial =
         run({pair(0), pair(1)}, {bounds(0, Scalar(8.5), 10), bounds(1, Scalar(9.5), 10)}, 5, 1, {}, Scalar(.75));
     require(
-        mixed.state.activeCount == 1 && mixed.state.toleranceRetiredCount == 1 &&
-            mixed.state.lowerBound == Scalar(8.5) && mixed.state.retiredLowerBound == Scalar(9.5),
-        "Mixed active/retired queue lost an envelope");
+        partial.state.activeCount == 1 && partial.state.toleranceRetiredCount == 1 &&
+            partial.state.lowerBound == Scalar(8.5) && partial.state.retiredLowerBound == Scalar(9.5),
+        "Partially retired queue lost an envelope");
     auto later = run({pair(2)}, {bounds(2, Scalar(9.4), Scalar(9.5))}, 1, 0, all.state, Scalar(.75));
     Scalar finished = std::min(all.state.retiredLowerBound, later.state.retiredLowerBound);
     require(

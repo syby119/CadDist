@@ -1,4 +1,4 @@
-# Mix 的计算范围
+# 距离查询的计算范围
 
 ## 查询路径
 
@@ -12,7 +12,7 @@
    和[自适应细分](../Source/Distance/PatchPairRefinement.cu) 缩小区间。
    GPU 队列、待生成的分页和主机暂存任务都参与下界计算。候选阶段发生容量溢出时，定界阶段重新枚举完整覆盖。
 
-应用只调用 [runMix](../Source/App/DistanceQuery.cpp)。两个阶段共用 BVH 排序，
+调用 [DistanceQueryApp::run](../Source/App/DistanceQuery.cpp) 即可完成查询。两个阶段共用 BVH 排序，
 候选阶段部分距离量使用平方单位，最终的 `lowerBound`、`upperBound` 和 `distanceTolerance`
 均使用模型长度单位。容差由相对容差和两个根包围盒中较大的对角线长度确定。
 同一应用实例可串行复用，不支持并发查询。
@@ -34,7 +34,7 @@
 ## 裁剪误差示例
 
 设面映射为 $S$，原始裁剪域为 $D$，保存的 UV 三角形并集为 $K$。
-Mix 在 $S(K)$ 上求距，即使曲面求值精确，$K$ 与 $D$ 的差异仍可能改变最小距离。
+查询在 $S(K)$ 上求距。即使曲面求值精确，$K$ 与 $D$ 的差异仍可能改变最小距离。
 区间成立还依赖输入包围盒与导数界的保守性，以及数值计算的精度。
 
 [回归用例 `checkTrimChordError`](../Test/GeometryMigration.cu) 使用两个共面的平面片。

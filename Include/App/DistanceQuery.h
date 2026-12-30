@@ -1,7 +1,7 @@
 #pragma once
 
-#include "Query/MixOptions.h"
-#include "Query/MixResult.h"
+#include "Query/Options.h"
+#include "Query/Result.h"
 
 #include <memory>
 #include <string>
@@ -18,7 +18,7 @@ public:
     DistanceQueryApp& operator=(DistanceQueryApp const&) = delete;
 
     // Query the NURBS patches over the stored UV triangles.
-    MixResult runMix(MixOptions const& options = {});
+    Result run(Options const& options = {});
 
     // Borrowed model descriptors in the BVH ordering used by all query stages.
     // The application owns the arrays; kernel inputs enforce element constness.
@@ -28,7 +28,7 @@ public:
     // The constructor reserves the default working set. Reserve a larger set
     // here before timing; queries retain any additional capacity they need.
     // One application/workspace must not execute concurrent queries.
-    void reserveQueryMemory(MixOptions const& options = {}, size_t localCandidateCapacity = 1u << 20);
+    void reserveQueryMemory(Options const& options = {}, size_t localCandidateCapacity = 1u << 20);
 
 private:
     // Raw GPU allocations for one model, all in the same BVH ordering.

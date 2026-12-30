@@ -1,6 +1,6 @@
 #pragma once
 
-// Candidate generation for Mix. These scores drive pruning and initial guesses.
+// Candidate scores drive pruning and initial guesses.
 #include "LocalDistanceQuery.cuh"
 #include "ModelBvh.cuh"
 #include <cub/block/block_reduce.cuh>

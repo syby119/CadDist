@@ -27,7 +27,7 @@ static void require(bool condition, char const* message) {
     }
 }
 
-static MixResult globalQuery(
+static Result globalQuery(
     ModelData const& a,
     ModelData const& b,
     GlobalDistanceOptions const& options,
@@ -297,7 +297,7 @@ static std::vector<PatchPairDistanceBounds> evaluate(
     return results;
 }
 
-static void checkGlobalWitness(MixResult const& result, ModelData a, ModelData b) {
+static void checkGlobalWitness(Result const& result, ModelData a, ModelData b) {
     auto const& best = result.closest;
     require(
         best.triangleA >= 0 && best.triangleA < a.triangleCount && best.triangleB >= 0 &&
@@ -351,7 +351,7 @@ static void checkGlobalWitness(MixResult const& result, ModelData a, ModelData b
         "Returned points, distance squared and upper bound disagree");
 }
 
-static void requireConverged(MixResult const& result, Scalar expected) {
+static void requireConverged(Result const& result, Scalar expected) {
     if (result.status != DistanceStatus::Converged) {
         std::cerr << "Global status=" << distanceStatusName(result.status) << " interval=[" << result.lowerBound << ','
                   << result.closest.distance << "] iterations=" << result.iterations
@@ -801,26 +801,26 @@ static void spinTest(std::filesystem::path const& data) {
             fifty[i].lowerBound <= fifty[i].upperBound && fifty[i].upperBound <= zero[i].upperBound,
             "Invalid spin interval or FW lost the baseline candidate");
     }
-    MixOptions options;
-    auto result = app.runMix(options);
+    Options options;
+    auto result = app.run(options);
     if (result.status != DistanceStatus::Converged) {
-        std::cerr << "Spin Mix status=" << distanceStatusName(result.status) << " interval=[" << result.lowerBound
-                  << ',' << result.closest.distance << "] iterations=" << result.iterations
+        std::cerr << "Spin status=" << distanceStatusName(result.status) << " interval=[" << result.lowerBound << ','
+                  << result.closest.distance << "] iterations=" << result.iterations
                   << " initial=" << result.initialPairCount << " active=" << result.activePairCount << '\n';
     }
     require(
         result.status == DistanceStatus::Converged &&
             result.closest.distance - result.lowerBound <= result.distanceTolerance,
-        "Spin Mix query did not establish its requested tolerance");
+        "Spin query did not establish its requested tolerance");
     checkGlobalWitness(result, a, b);
     std::cout.precision(17);
-    std::cout << "Spin Mix interval: [" << result.lowerBound << ", " << result.closest.distance
+    std::cout << "Spin interval: [" << result.lowerBound << ", " << result.closest.distance
               << "] iterations=" << result.iterations << " initial=" << result.initialPairCount
               << " active=" << result.activePairCount << '\n';
     auto limited = options;
     limited.maxIterations = 0;
     limited.relativeTolerance = 0;
-    auto unresolved = app.runMix(limited);
+    auto unresolved = app.run(limited);
     require(
         unresolved.status == DistanceStatus::IterationLimit && unresolved.closest.distance > unresolved.lowerBound,
         "Application hid an unresolved iteration-limited query");
@@ -1185,7 +1185,7 @@ static void globalQueryTest(std::vector<TestPatch> const& patches) {
         // envelope across every restored batch rather than replace it by U.
         // The exact quadratic bounds can meet equality at the dyadic
         // minimum, legitimately returning [1,1] in double. A small, valid
-        // slack on the identically-zero mixed derivative makes this case
+        // slack on the identically-zero UV cross derivative makes this case
         // exercise a nonzero tolerance envelope in both precisions.
         auto retiredPatch = patches[8];
         auto retiredOpposite = opposite;

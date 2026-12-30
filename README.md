@@ -1,12 +1,11 @@
 # CadDist
 
-CadDist 在 GPU 上计算两个 IBrep2 模型的曲面最小距离。查询采用 **Mix**，
-返回距离上下界、曲面点对和停止状态。代码基于 gCadDist 的 `mix` 分支
-（`3907525`），使用本仓库的 `Base/Gpu` 和 `Vendor/GGM`。
+CadDist 在 GPU 上计算两个 IBrep2 模型的曲面最小距离，返回距离上下界、曲面点对和停止状态。
+代码基于 gCadDist 的提交 `3907525`，使用本仓库的 `Base/Gpu` 和 `Vendor/GGM`。
 
 **误差范围**　当前区间针对 IBrep2 保存的 UV 三角形在 NURBS 曲面上的像。
 文件没有原始裁剪环或参数曲线，`Converged` 仅表示在这个离散参数域上达到容差。
-见[裁剪误差示例](Docs/Mix.md#裁剪误差示例)。
+见[裁剪误差示例](Docs/DistanceQuery.md#裁剪误差示例)。
 
 ## 构建与运行
 
@@ -36,7 +35,7 @@ Linux 或 WSL2 可使用 `linux-gcc-release` 预设。Visual Studio 多配置生
 
 ## 查询
 
-`CadDist [<a.ibrep2> <b.ibrep2>] [mix]` 无参数时使用仓库内的两个 spin 示例。
+`CadDist [<a.ibrep2> <b.ibrep2>]` 无参数时使用仓库内的两个 spin 示例。
 退出码 `0` 表示收敛，`1` 表示参数、输入、数值或运行错误，`2` 表示达到预算或精度限制。
 遇到限制时应检查剩余区间。查询使用的三角形顺序由 BVH 决定，点对顺序可能与文件顺序不同。
 
@@ -46,9 +45,9 @@ C++ 目标链接 `CadDist::Core`，通过 [DistanceQueryApp](Include/App/Distanc
 #include "App/DistanceQuery.h"
 
 DistanceQueryApp app("a.ibrep2", "b.ibrep2");
-MixOptions options;
+Options options;
 options.relativeTolerance = Scalar(1e-6);
-auto result = app.runMix(options);
+auto result = app.run(options);
 ```
 
 ## 工具
@@ -59,7 +58,7 @@ auto result = app.runMix(options);
 | `splitIBrepKnots` | 沿节点线细分现有 UV 三角形并更新导数界 |
 | `validateIBrep2` | 抽样检查导数界并写出 JSON 报告 |
 | `fillIBrepOBBs` | 采样拟合 OBB，需要 Eigen3 和 `-DCADDIST_BUILD_OBB_TOOL=ON` |
-| `benchmarkMix` | 重复查询并报告距离区间、点对验证、队列用量和计时 |
+| `benchmark` | 重复查询并报告距离区间、点对验证、队列用量和计时 |
 
 Ninja 构建将工具放在对应构建目录的 `Tools/` 下。示例命令使用独立的输出路径。
 
@@ -67,7 +66,7 @@ Ninja 构建将工具放在对应构建目录的 `Tools/` 下。示例命令使�
 $tools = ".\out\build\windows-vs-release\Tools"
 & "$tools\extendIBrep.exe" Assets/spin1.ibrep out/spin1.ibrep2
 & "$tools\validateIBrep2.exe" out/spin1.ibrep2 out/spin1-check.json
-& "$tools\benchmarkMix.exe" Assets/spin1.ibrep2 Assets/spin2.ibrep2 5
+& "$tools\benchmark.exe" Assets/spin1.ibrep2 Assets/spin2.ibrep2 5
 ```
 
 命令行查询只使用 `Base/Gpu` 的 CUDA 资源封装。窗口与图形模块 `Base/Common`、

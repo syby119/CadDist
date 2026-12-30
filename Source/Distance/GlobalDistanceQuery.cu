@@ -11,12 +11,12 @@
 #include <stdexcept>
 #include <utility>
 
-static bool consistent(MixResult const& result) {
+static bool consistent(Result const& result) {
     return std::isfinite(result.lowerBound) && result.lowerBound >= 0 && std::isfinite(result.closest.distance) &&
            result.lowerBound <= result.closest.distance;
 }
 
-static bool withinTolerance(MixResult const& result) {
+static bool withinTolerance(Result const& result) {
     if (result.lowerBound == result.closest.distance) {
         return true;
     }
@@ -46,7 +46,7 @@ validateGlobalDistanceInput(ModelData const& modelA, ModelData const& modelB, Gl
         if (view->leafPairCount < 0 || view->leafPairCount == std::numeric_limits<int>::max() ||
             (view->leafPairCount > 0 &&
              (!view->nodeIndicesA || !view->nodeIndicesB || !view->patchLowerBoundsSquared))) {
-            throw std::invalid_argument("Incomplete Mix candidate frontier");
+            throw std::invalid_argument("Incomplete candidate frontier");
         }
     }
 }
@@ -118,7 +118,7 @@ GlobalDistanceSearch::GlobalDistanceSearch(
     m_result.queueCapacity = m_queueCapacity;
 }
 
-MixResult GlobalDistanceSearch::run() {
+Result GlobalDistanceSearch::run() {
     m_workspace.m_backlog.clear();
     m_workspace.m_timer.tick(m_stream);
 
@@ -533,7 +533,7 @@ bool GlobalDistanceSearch::scanInitialPages() {
     return true;
 }
 
-MixResult GlobalDistanceSearch::refineRegions() {
+Result GlobalDistanceSearch::refineRegions() {
     auto& state = m_feedback->state;
 
     for (;;) {
@@ -772,7 +772,7 @@ void GlobalDistanceSearch::reserveResidentQueues(int capacity) {
     }
 }
 
-MixResult GlobalDistanceSearch::finish(DistanceStatus status) {
+Result GlobalDistanceSearch::finish(DistanceStatus status) {
     // Every exit with a feasible incumbent returns its Cartesian points,
     // including initial-guess certificates and unresolved resource limits.
     if (std::isfinite(m_result.closest.distance)) {
@@ -1014,7 +1014,7 @@ void GlobalDistanceSearch::evaluateCurrentRegions(int budget, bool cachedRoot) {
         m_currentCount, m_pairs[0], m_modelA, m_modelB, m_bounds[0], budget, m_stream, true, m_result.closest.distance);
 }
 
-MixResult refineDistanceBounds(
+Result refineDistanceBounds(
     ModelData const& modelA,
     ModelData const& modelB,
     GlobalDistanceOptions const& options,
@@ -1030,7 +1030,7 @@ MixResult refineDistanceBounds(
         workspace = temporary.get();
     }
 
-    MixResult result;
+    Result result;
     {
         GlobalDistanceSearch search(modelA, modelB, options, stream, *workspace);
         result = search.run();

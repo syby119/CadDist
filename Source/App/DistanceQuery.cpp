@@ -143,7 +143,7 @@ DistanceQueryApp::~DistanceQueryApp() noexcept {
     release();
 }
 
-void DistanceQueryApp::reserveQueryMemory(MixOptions const& options, size_t localCandidateCapacity) {
+void DistanceQueryApp::reserveQueryMemory(Options const& options, size_t localCandidateCapacity) {
     if (options.queueCapacity <= 0 || localCandidateCapacity > (size_t(std::numeric_limits<int>::max()) - 127) / 4) {
         throw std::invalid_argument("Invalid query memory capacity");
     }
@@ -162,7 +162,7 @@ ModelData const& DistanceQueryApp::gpuModelB() const noexcept {
     return m_modelB;
 }
 
-MixResult DistanceQueryApp::runMix(MixOptions const& options) {
+Result DistanceQueryApp::run(Options const& options) {
     GlobalDistanceOptions configured{options};
     configured.modelRootA = m_modelA.bvh + 1;
     configured.modelRootB = m_modelB.bvh + 1;

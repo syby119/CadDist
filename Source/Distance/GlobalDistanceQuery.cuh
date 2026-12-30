@@ -2,7 +2,7 @@
 
 #include "Type.h"
 #include "Query/GlobalDistanceOptions.h"
-#include "Query/MixResult.h"
+#include "Query/Result.h"
 #include "Query/GlobalDistanceTaskBacklog.h"
 #include "PatchPairQueue.cuh"
 #include "SurfacePatchBounds.cuh"
@@ -131,7 +131,7 @@ private:
 // and valid saved derivative bounds, under the existing NURBS evaluation
 // floating-point contract. Only Converged establishes the requested tolerance;
 // resource and precision limits retain a covering, unresolved distance interval.
-MixResult refineDistanceBounds(
+Result refineDistanceBounds(
     ModelData const& modelA,
     ModelData const& modelB,
     GlobalDistanceOptions const& options = {},

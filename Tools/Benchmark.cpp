@@ -17,13 +17,13 @@ int main(int argc, char** argv) {
     try {
         if (argc < 3 || argc > 10) {
             throw std::invalid_argument(
-                "Usage: benchmarkMix <a.ibrep2> <b.ibrep2> [runs=50] [max-iterations=1000] [warmups=2] "
+                "Usage: benchmark <a.ibrep2> <b.ibrep2> [runs=50] [max-iterations=1000] [warmups=2] "
                 "[capacities=adaptive] [fw-budgets=50] [repeat-heavy=1] [relative-tolerance=1e-6]");
         }
         int runs = argc > 3 ? std::stoi(argv[3]) : 50;
         int warmups = argc > 5 ? std::stoi(argv[5]) : 2;
         int repeatHeavy = argc > 8 ? std::stoi(argv[8]) : 1;
-        MixOptions options;
+        Options options;
         if (argc > 4) {
             options.maxIterations = std::stoi(argv[4]);
         }
@@ -129,7 +129,7 @@ int main(int argc, char** argv) {
                 options.adaptiveQueueCapacity = settings[index].capacity.adaptive;
                 options.fwIterations = settings[index].fwIterations;
                 auto started = std::chrono::steady_clock::now();
-                auto r = app.runMix(options);
+                auto r = app.run(options);
                 double wall =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
                 double other = wall - double(r.localTimeMs) - double(r.globalTimeMs);
@@ -166,7 +166,7 @@ int main(int argc, char** argv) {
                 bool statusValid =
                     r.status != DistanceStatus::InvalidInput && r.status != DistanceStatus::NumericalFailure;
                 allValid = allValid && witnessValid && intervalValid && toleranceValid && statusValid && timingValid;
-                std::cout << "BENCH_MIX {\"run\":" << run << ",\"mode\":" << std::quoted("mix") << ",\"precision\":\""
+                std::cout << "BENCH {\"run\":" << run << ",\"precision\":\""
                           << (CADDIST_USE_DOUBLE ? "double" : "float")
                           << "\",\"status\":" << std::quoted(distanceStatusName(r.status))
                           << ",\"total_ms\":" << r.totalTimeMs << ",\"local_ms\":" << r.localTimeMs
