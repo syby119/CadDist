@@ -36,6 +36,7 @@ add_library(CadDistCore STATIC
     Source/Distance/LocalDistanceQuery.cu
     Source/Query/GlobalDistanceTaskBacklog.cpp
     Source/Distance/GlobalDistanceQuery.cu
+    Source/Distance/GlobalDistanceSearch.cu
 )
 add_library(CadDist::Core ALIAS CadDistCore)
 target_include_directories(CadDistCore PUBLIC Include Base PRIVATE Source)

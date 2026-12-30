@@ -1,4 +1,5 @@
 #include "Distance/PatchPairQueue.cuh"
+#include "Query/GlobalDistanceTaskBacklog.h"
 #include "Gpu/Utility.h"
 #include "Gpu/Stream.h"
 #include "Gpu/Buffer/Buffer.h"
@@ -322,6 +323,31 @@ static void limitAndIncumbentTest() {
         "Zero-input queue failed to preserve the previous solution");
 }
 
+static void backlogTest() {
+    GlobalDistanceTaskBacklog backlog;
+    GlobalDistanceTask tasks[] = {{pair(0), bounds(0, 5)}, {pair(1), bounds(1, 2)}};
+    constexpr uint64_t offset = uint64_t{1} << 34;
+    backlog.savePage(offset, offset + 7, 3);
+    backlog.save(tasks);
+    require(
+        backlog.pairCount() == 9 && !backlog.front().isPage() && backlog.front().lowerBound == 2,
+        "Saved tasks did not retain their minimum lower bound");
+    backlog.pop();
+    require(backlog.pairCount() == 7 && backlog.front().pageBegin == offset, "Page lost its 64-bit offset");
+
+    // Reuse the same slots for both forms of pending work.
+    backlog.savePage(0, 4, 1);
+    require(backlog.front().records.empty() && backlog.pairCount() == 11, "Reused page retained old tasks");
+    backlog.clear();
+    require(backlog.empty() && backlog.pairCount() == 0, "Backlog leaked coverage across queries");
+    backlog.save(tasks);
+    require(
+        !backlog.front().isPage() && backlog.front().size() == 2 && equal(backlog.front().records[1].pair, pair(1)),
+        "Spill inherited an obsolete page range");
+    backlog.pop();
+    require(backlog.empty() && backlog.pairCount() == 0, "Popping the final batch left pending tasks");
+}
+
 static void invalidTest() {
     auto bad = bounds(0);
     bad.status = PatchPairBoundsStatus::InvalidInput;
@@ -451,6 +477,7 @@ static void argumentTest() {
 
 int main() {
     try {
+        backlogTest();
         int devices = 0;
         if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
             return 77;

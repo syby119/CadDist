@@ -4,7 +4,14 @@
 #include "Query/Options.h"
 #include "Query/SurfaceDistanceWitness.h"
 
+#include <algorithm>
 #include <optional>
+
+// Reservation and the first query must choose the same working set.
+inline int initialQueueCapacity(Options const& options) noexcept {
+    constexpr int initialCapacity = 1 << 18;
+    return options.adaptiveQueueCapacity ? std::min(options.queueCapacity, initialCapacity) : options.queueCapacity;
+}
 
 // Private handoff from candidate generation to refinement.
 struct GlobalDistanceOptions : Options {

@@ -8,7 +8,8 @@
    Frank–Wolfe 优化得到候选点对。交给定界阶段的数据包含完整的叶节点对覆盖和逐槽 OBB 下界。
    仅保留优化器访问过的片对可能遗漏最小值。
 3. [定界阶段](../Source/Distance/GlobalDistanceQuery.cu) 在曲面上重新求值候选点，
-   以可行点对更新距离上界，利用[曲面片对距离界](../Source/Distance/PatchPairDistanceBounds.cu)
+   用可行点对确定距离上界并统计初始片对。
+   [全局搜索](../Source/Distance/GlobalDistanceSearch.cu) 利用[曲面片对距离界](../Source/Distance/PatchPairDistanceBounds.cu)
    和[自适应细分](../Source/Distance/PatchPairRefinement.cu) 缩小区间。
    GPU 队列、待生成的分页和主机暂存任务都参与下界计算。候选阶段发生容量溢出时，定界阶段重新枚举完整覆盖。
 

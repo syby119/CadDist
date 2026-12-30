@@ -1,7 +1,6 @@
 #pragma once
 
-// Private kernels for model validation, hierarchy construction, candidate
-// enumeration and queue transfers. Included by the host query implementation.
+// Private kernels for model validation, hierarchy construction and candidate enumeration.
 #include "GlobalDistanceSearch.cuh"
 #include "ModelBvh.cuh"
 #include "DirectedRounding.cuh"
@@ -9,35 +8,6 @@
 #include <cub/device/device_scan.cuh>
 #include <algorithm>
 #include <cmath>
-
-static __global__ void packQueueKernel(
-    int count,
-    SurfacePatchPair const* pairs,
-    PatchPairDistanceBounds const* bounds,
-    GlobalDistanceTask* records) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) {
-        records[i] = {pairs[i], bounds[i]};
-    }
-}
-
-static __global__ void unpackQueueKernel(
-    int count,
-    GlobalDistanceTask const* records,
-    SurfacePatchPair* pairs,
-    PatchPairDistanceBounds* bounds) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) {
-        pairs[i] = records[i].pair;
-        bounds[i] = records[i].bounds;
-    }
-}
-
-static __global__ void
-splitMetricsKernel(PatchPairDistanceBounds const* bounds, Scalar upper, PatchPairRefinementMetrics* metrics) {
-    auto b = bounds[0];
-    *metrics = {b.lowerBound, upper, b.deviationA, b.deviationB, b.chordDiameterA, b.chordDiameterB};
-}
 
 static __device__ SurfacePatchBox unite(SurfacePatchBox a, SurfacePatchBox b) {
     return {

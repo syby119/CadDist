@@ -44,78 +44,57 @@ struct GlobalDistanceHostFeedback {
 // concurrently executing query.
 class GlobalDistanceWorkspace {
 public:
-    GlobalDistanceWorkspace() = default;
-    ~GlobalDistanceWorkspace() noexcept = default;
-
-    GlobalDistanceWorkspace(GlobalDistanceWorkspace&&) noexcept = default;
-    GlobalDistanceWorkspace& operator=(GlobalDistanceWorkspace&&) noexcept = default;
-
     void reserve(int trianglesA, int trianglesB, int queueCapacity, int localCandidates = 0);
 
 private:
-    // Conservative boxes for every base patch, in model BVH order.
-    gpu::Buffer<SurfacePatchBox> m_patchBoxesABuffer;
-    gpu::Buffer<SurfacePatchBox> m_patchBoxesBBuffer;
+    struct RegionQueue {
+        gpu::Buffer<SurfacePatchPair> pairs;
+        gpu::Buffer<PatchPairDistanceBounds> bounds;
 
-    // Basis-evaluated chord vertices and deviation bounds for initial pairs.
-    gpu::Buffer<SurfacePatchGeometry> m_patchGeometryABuffer;
-    gpu::Buffer<SurfacePatchGeometry> m_patchGeometryBBuffer;
+        void reserve(size_t capacity) {
+            pairs.reserve(capacity);
+            bounds.reserve(capacity);
+        }
+    };
 
-    // B-model search hierarchy and A-model root for fallback scale computation.
-    gpu::Buffer<SurfacePatchBox> m_hierarchyNodesBBuffer;
+    // Base patch data in BVH order. Only candidate screening needs chord geometry.
+    gpu::Buffer<SurfacePatchBox> m_boxesA, m_boxesB;
+    gpu::Buffer<SurfacePatchGeometry> m_geometryA, m_geometryB;
+    gpu::Buffer<SurfacePatchBox> m_nodesB;
     gpu::Buffer<SurfacePatchBox, 1> m_rootA;
 
-    // Per-patch validation statuses and invalid-patch flags.
-    gpu::Buffer<int> m_validationCodesBuffer;
-
-    // Maximum validation status and invalid-patch count.
+    // Per-patch status codes and invalid flags, reduced to two scalars.
+    gpu::Buffer<int> m_validationCodes;
     gpu::Buffer<int, 2> m_modelErrors;
 
-    // Real Local input pair count, before Global culling.
+    // Count and replay candidate pages using the same prefix offsets.
     gpu::Buffer<uint64_t, 1> m_localRawCount;
+    gpu::Buffer<uint64_t> m_initialCounts, m_initialOffsets;
+    gpu::Buffer<Scalar> m_initialLowerBounds;
+    gpu::Buffer<Scalar, 3> m_coarseBounds; // lower bound, model scale, absolute tolerance
 
-    // Counts and prefix offsets for initial candidate enumeration.
-    gpu::Buffer<uint64_t> m_initialPairCountsBuffer;
-    gpu::Buffer<uint64_t> m_initialPairOffsetsBuffer;
-
-    // Per-group lower bounds reduced into the initial global interval.
-    gpu::Buffer<Scalar> m_initialLowerBoundsBuffer;
-
-    // Initial lower bound, model scale D and absolute tolerance tau.
-    gpu::Buffer<Scalar, 3> m_coarseBounds;
-
-    // Resident B&B regions and bounds; ping-pong buffers retain their capacity.
-    gpu::Buffer<SurfacePatchPair> m_patchPairsBuffer[2];
-    gpu::Buffer<PatchPairDistanceBounds> m_pairBoundsBuffer[2];
-
-    // Queue incumbent, active counts and refinement status.
+    // Compaction sorts the input into a separate queue. Expansion writes back to the input.
+    RegionQueue m_input, m_sorted;
     gpu::Buffer<PatchPairQueueState, 1> m_queueState;
-
-    // Feasible witness validation.
     gpu::Buffer<SurfaceDistanceWitness, 1> m_checkedWitness;
-
-    // Shared queue-key/index scratch and sequential CUB work areas.
-    gpu::Buffer<unsigned char> m_cubScratchBuffer;
-
-    // One pinned GPU-to-CPU feedback record, reused by every query phase.
+    gpu::Buffer<unsigned char> m_scratch;
     gpu::PinnedBuffer<GlobalDistanceHostFeedback, 1> m_feedback;
 
-    // Device/pinned staging for spilling and resuming task records.
-    gpu::Buffer<GlobalDistanceTask> m_deviceRecordsBuffer;
-    gpu::PinnedBuffer<GlobalDistanceTask> m_hostRecordsBuffer;
-
-    // Host overflow and implicit pages; recycled batches keep their capacity.
+    // Stage a single transfer at a time. Host batches outlive the staging storage.
+    gpu::Buffer<GlobalDistanceTask> m_deviceRecords;
+    gpu::PinnedBuffer<GlobalDistanceTask> m_hostRecords;
     GlobalDistanceTaskBacklog m_backlog;
 
     // Four-child fallback when the logical resident capacity is smaller than four.
     gpu::Buffer<PatchPairRefinementMetrics, 1> m_splitMetrics;
     gpu::Buffer<SurfacePatchPair, 4> m_splitChildren;
     gpu::Buffer<PatchPairSplitDecision, 1> m_splitDecision;
-
     gpu::Timer m_timer;
 
-private:
+    void reserveGeometry(int countA, int countB, bool cacheGeometry);
     void reserveInitialGroups(int groups);
+    void reserveQueues(int capacity);
+    void reserveTransfers(int capacity);
     friend class GlobalDistanceSearch;
 };
 
