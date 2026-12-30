@@ -101,7 +101,10 @@ deBoorControls(Scalar4* points, Scalar const* knots, uint32_t span, uint32_t deg
 // Use the original homogeneous controls for bounds and final FW candidates.
 // The power-basis cache remains the inexpensive evaluator inside FW.
 static __device__ Scalar3 deBoorPoint(NurbsSurface const& surface, Scalar2 uv) {
-    auto const [uCount, vCount, pu, pv] = surface.getDimensions();
+    uint32_t const uCount = surface.uCtrlptCnt;
+    uint32_t const vCount = surface.vCtrlptCnt;
+    uint32_t const pu = surface.uDegree;
+    uint32_t const pv = surface.vDegree;
     uint32_t uSpan = ggm::findKnotSpanIndex(uCount, pu, surface.uKnots, uv.x);
     uint32_t vSpan = ggm::findKnotSpanIndex(vCount, pv, surface.vKnots, uv.y);
     auto* rows = static_cast<Scalar4*>(alloca((size_t(pu) + pv + 2) * sizeof(Scalar4)));
@@ -225,7 +228,10 @@ static __device__ PatchPairBoundsStatus loadPatch(
     patch.surface = model.surfaces[surfaceIndex];
     patch.domain = domain;
     auto const* s = patch.surface;
-    auto const [uCount, vCount, pu, pv] = s->getDimensions();
+    uint32_t const uCount = s->uCtrlptCnt;
+    uint32_t const vCount = s->vCtrlptCnt;
+    uint32_t const pu = s->uDegree;
+    uint32_t const pv = s->vDegree;
     for (int i = 0; i < 3; ++i) {
         patch.baseUvs[i] = model.uvs[3 * size_t(index) + i];
         if (!finite(patch.baseUvs[i])) {

@@ -114,7 +114,10 @@ __global__ static void sampleDerivatives(
     double* maxima = &maximum.norms.x;
     double* powerMaxima = &maximum.powerNorms.x;
     int* indices = &maximum.indices.x;
-    auto const [uCount, vCount, p, q] = surface->getDimensions();
+    uint32_t const uCount = surface->uCtrlptCnt;
+    uint32_t const vCount = surface->vCtrlptCnt;
+    uint32_t const p = surface->uDegree;
+    uint32_t const q = surface->vDegree;
     for (int sample = 0; sample < samplesPerTriangle; ++sample) {
         auto uv = sampleUV(uvs[3 * triangle], uvs[3 * triangle + 1], uvs[3 * triangle + 2], triangle, face, sample);
         double3 derivatives[3];

@@ -156,7 +156,10 @@ __device__ static void deBoor(Double4* points, Scalar const* knots, uint32_t spa
 __device__ static double3 pointAt(ModelData model, int triangle, Scalar2 bary) {
     auto uv = uvAt(model.uvs + 3 * triangle, bary);
     auto const& surface = *model.surfaces[model.triangleToSurface[triangle]];
-    auto const [uCount, vCount, pu, pv] = surface.getDimensions();
+    uint32_t const uCount = surface.uCtrlptCnt;
+    uint32_t const vCount = surface.vCtrlptCnt;
+    uint32_t const pu = surface.uDegree;
+    uint32_t const pv = surface.vDegree;
     uint32_t uSpan = ggm::findKnotSpanIndex(uCount, pu, surface.uKnots, uv.x);
     uint32_t vSpan = ggm::findKnotSpanIndex(vCount, pv, surface.vKnots, uv.y);
     auto* uPoints = static_cast<Double4*>(alloca((size_t(pu) + pv + 2) * sizeof(Double4)));

@@ -85,7 +85,10 @@ static bool patchInteriorBounds(Surface const& surface, double2 a, double2 b, do
     }
     typename Impl::Polygon triangle{{a.x, a.y}, {b.x, b.y}, {c.x, c.y}};
     auto box = Impl::bounds(triangle);
-    auto const [uCount, vCount, uDegree, vDegree] = surface.getDimensions();
+    uint32_t const uCount = surface.uCtrlptCnt;
+    uint32_t const vCount = surface.vCtrlptCnt;
+    uint32_t const uDegree = surface.uDegree;
+    uint32_t const vDegree = surface.vDegree;
     int const p = int(uDegree);
     int const q = int(vDegree);
     uint32_t const uKnotCount = uCount + uDegree + 1;
@@ -222,9 +225,8 @@ std::vector<double3> computeSecondDerivativeBounds(BRepFace& face) {
     // GGM's bounds API reads host arrays directly; no GPU surface or evaluation cache is needed.
     std::vector<long double> uKnots(face.uknots.begin(), face.uknots.end());
     std::vector<long double> vKnots(face.vknots.begin(), face.vknots.end());
-    ggm::BsplineSurfaceDimensions const dims{uCount, vCount, face.uDegree, face.vDegree};
     ggm::TRationalBsplineSurface<BoundsPoint4, BoundsPoint3> const surface{
-        homogeneous.data(), nullptr, uKnots.data(), vKnots.data(), dims
+        homogeneous.data(), nullptr, uKnots.data(), vKnots.data(), uCount, vCount, face.uDegree, face.vDegree
     };
 
     // Equal weights cancel exactly: use GGM's polynomial overload instead of
@@ -232,7 +234,7 @@ std::vector<double3> computeSecondDerivativeBounds(BRepFace& face) {
     bool constantWeights =
         std::all_of(face.weights.begin(), face.weights.end(), [&](double w) { return w == face.weights.front(); });
     ggm::TBsplineSurface<BoundsPoint3> const polynomial{
-        polynomialControls.data(), nullptr, uKnots.data(), vKnots.data(), dims
+        polynomialControls.data(), nullptr, uKnots.data(), vKnots.data(), uCount, vCount, face.uDegree, face.vDegree
     };
 
     std::vector<double3> bounds(face.uvs.size() / 3);
