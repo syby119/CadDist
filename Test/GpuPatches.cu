@@ -82,14 +82,23 @@ struct Sample {
     double u, v, z;
 };
 
+// Repack on the device to check the tag and address before dereferencing the pointer.
+template <class Surface>
+static __device__ double3 sampleSurface(uint64_t surface, double u, double v) {
+    auto ptr = surfacePointer<Surface>(surface);
+    if (!ptr || packSurface(ptr) != surface) {
+        return {NAN, NAN, NAN};
+    }
+    return ptr->getPoint(u, v);
+}
+
 template <class Patch>
 static __global__ void evaluate(Patch const* patches, double2 const* parameters, Sample* samples) {
     auto const& patch = patches[blockIdx.x];
     auto st = parameters[threadIdx.x];
     auto uv = patch.uv(st.x, st.y);
     static_assert(std::is_same_v<decltype(uv), double2>);
-    auto plane = surfacePointer<ggm::TPlane<double3>>(patch.surface);
-    auto z = surfaceType(patch.surface) == ggm::SurfaceType::Plane ? plane->getPoint(uv.x, uv.y).z : NAN;
+    auto z = sampleSurface<ggm::TPlane<double3>>(patch.surface, uv.x, uv.y).z;
     samples[blockIdx.x * blockDim.x + threadIdx.x] = {patch.surface, uv.x, uv.y, z};
 }
 
@@ -115,7 +124,7 @@ static auto check(char const* name, gpu::Buffer<Patch> const& patches, Records c
             auto uv = expected(patch, st.x, st.y);
             auto result = samples[i * count + j];
             // The two fixture planes have z equal to their face index.
-            if (result.z != patch.face ||
+            if (surfaceType(result.surface) != ggm::SurfaceType::Plane || result.z != patch.face ||
                 !(std::abs(result.u - uv[0]) <= tolerance && std::abs(result.v - uv[1]) <= tolerance)) {
                 std::cerr << name << '[' << i << "] sample " << j << " expected (" << uv[0] << ", " << uv[1]
                           << "), got (" << result.u << ", " << result.v << ")\n";
@@ -132,28 +141,28 @@ static __global__ void sampleSurfaces(TPatch const* patches, double3* result) {
     auto s = patches[i].surface;
     switch (surfaceType(s)) {
     case ggm::SurfaceType::Cylinder:
-        result[i] = surfacePointer<ggm::TCylinder<double3>>(s)->getPoint(0, 1);
+        result[i] = sampleSurface<ggm::TCylinder<double3>>(s, 0, 1);
         break;
     case ggm::SurfaceType::Cone:
-        result[i] = surfacePointer<ggm::TCone<double3>>(s)->getPoint(0, 1);
+        result[i] = sampleSurface<ggm::TCone<double3>>(s, 0, 1);
         break;
     case ggm::SurfaceType::Sphere:
-        result[i] = surfacePointer<ggm::TSphere<double3>>(s)->getPoint(0, 0);
+        result[i] = sampleSurface<ggm::TSphere<double3>>(s, 0, 0);
         break;
     case ggm::SurfaceType::Torus:
-        result[i] = surfacePointer<ggm::TTorus<double3>>(s)->getPoint(0, 1.5707963267948966);
+        result[i] = sampleSurface<ggm::TTorus<double3>>(s, 0, 1.5707963267948966);
         break;
     case ggm::SurfaceType::Bezier:
-        result[i] = surfacePointer<ggm::TBezierSurface<double3>>(s)->getPoint(0.25, 0.5);
+        result[i] = sampleSurface<ggm::TBezierSurface<double3>>(s, 0.25, 0.5);
         break;
     case ggm::SurfaceType::RationalBezier:
-        result[i] = surfacePointer<ggm::TRationalBezierSurface<Double4, double3>>(s)->getPoint(0.25, 0.5);
+        result[i] = sampleSurface<ggm::TRationalBezierSurface<Double4, double3>>(s, 0.25, 0.5);
         break;
     case ggm::SurfaceType::Bspline:
-        result[i] = surfacePointer<ggm::TBsplineSurface<double3>>(s)->getPoint(0.25, 0.5);
+        result[i] = sampleSurface<ggm::TBsplineSurface<double3>>(s, 0.25, 0.5);
         break;
     case ggm::SurfaceType::RationalBspline:
-        result[i] = surfacePointer<ggm::TRationalBsplineSurface<Double4, double3>>(s)->getPoint(0.25, 0.5);
+        result[i] = sampleSurface<ggm::TRationalBsplineSurface<Double4, double3>>(s, 0.25, 0.5);
         break;
     default:
         result[i] = {NAN, NAN, NAN};
@@ -205,7 +214,7 @@ static void checkSurfaces() {
     CHECK_CUDA(cudaMemcpy(patches.data(), gpu.tPatches().data(), gpu.tPatches().sizeBytes(), cudaMemcpyDeviceToHost));
     for (size_t i = 0; i < types.size(); ++i) {
         auto s = patches[i].surface;
-        if ((s >> 60) != static_cast<uint64_t>(types[i]) || packSurface(types[i], surfacePointer(s)) != s) {
+        if ((s >> 60) != static_cast<uint64_t>(types[i]) || surfaceType(s) != types[i] || !surfacePointer(s)) {
             throw std::runtime_error("Invalid packed surface pointer or type");
         }
     }
