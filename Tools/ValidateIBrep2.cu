@@ -1,6 +1,9 @@
 #include "App/BrepLoader.h"
 #include "Type.h"
 #include "Gpu/Buffer/Buffer.h"
+#include "Gpu/Utility.h"
+
+#include <GGM/Common/DeviceGeometry.h>
 #include <GGM/Surface/RationalBezierSurface.h>
 #include <GGM/Algorithm/Subdivide/BsplineBezierExtraction.h>
 
@@ -14,6 +17,7 @@
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
+#include <vector>
 
 constexpr int gridDivisions = 8;
 constexpr int randomSamples = 32;
@@ -22,36 +26,8 @@ constexpr int samplesPerTriangle = gridSamples + 1 + randomSamples;
 constexpr double absoluteTolerance = 1e-8;
 constexpr double relativeTolerance = 1e-8;
 
-static void checkCuda(cudaError_t error) {
-    if (error != cudaSuccess) {
-        throw std::runtime_error(cudaGetErrorString(error));
-    }
-}
-
-struct DeviceSurface {
-    ggm::TRationalBsplineSurface<Double4, double3>* data{};
-    explicit DeviceSurface(BRepFace const& face) {
-        auto uCount = static_cast<uint32_t>(face.uknots.size()) - face.uDegree - 1;
-        auto vCount = static_cast<uint32_t>(face.vknots.size()) - face.vDegree - 1;
-        data = ggm::TRationalBsplineSurface<Double4, double3>::create(
-            face.ctrlpts.data(),
-            uCount,
-            vCount,
-            face.weights.data(),
-            face.uknots.data(),
-            static_cast<uint32_t>(face.uknots.size()),
-            face.vknots.data(),
-            static_cast<uint32_t>(face.vknots.size()));
-        if (!data) {
-            throw std::runtime_error("Cannot create GGM surface for face " + std::to_string(face.tag));
-        }
-    }
-    ~DeviceSurface() {
-        ggm::TRationalBsplineSurface<Double4, double3>::destroy(data);
-    }
-    DeviceSurface(DeviceSurface const&) = delete;
-    DeviceSurface& operator=(DeviceSurface const&) = delete;
-};
+using ValidationSurface = ggm::TRationalBsplineSurface<Double4, double3>;
+using BezierPatch = ggm::TRationalBezierSurface<Double4, double3>;
 
 struct SampleMaximum {
     double3 norms{};
@@ -100,11 +76,11 @@ sampleUV(double2 a, double2 b, double2 c, size_t triangle, uint32_t face, int sa
 }
 
 __global__ static void sampleDerivatives(
-    ggm::TRationalBsplineSurface<Double4, double3> const* surface,
+    ValidationSurface const* surface,
     double2 const* uvs,
     size_t count,
     uint32_t face,
-    Double4* patches,
+    BezierPatch const* const* patches,
     SampleMaximum* output) {
     size_t triangle = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (triangle >= count) {
@@ -114,10 +90,12 @@ __global__ static void sampleDerivatives(
     double* maxima = &maximum.norms.x;
     double* powerMaxima = &maximum.powerNorms.x;
     int* indices = &maximum.indices.x;
-    uint32_t const uCount = surface->uCtrlptCnt;
-    uint32_t const vCount = surface->vCtrlptCnt;
-    uint32_t const p = surface->uDegree;
-    uint32_t const q = surface->vDegree;
+    uint32_t const uCount = surface->getUControlPointCount();
+    uint32_t const vCount = surface->getVControlPointCount();
+    uint32_t const p = surface->getUDegree();
+    uint32_t const q = surface->getVDegree();
+    auto const* uKnots = surface->getUKnots();
+    auto const* vKnots = surface->getVKnots();
     for (int sample = 0; sample < samplesPerTriangle; ++sample) {
         auto uv = sampleUV(uvs[3 * triangle], uvs[3 * triangle + 1], uvs[3 * triangle + 2], triangle, face, sample);
         double3 derivatives[3];
@@ -132,14 +110,13 @@ __global__ static void sampleDerivatives(
                 powerMaxima[derivative] = fmax(powerMaxima[derivative], norm);
             }
         }
-        uint32_t i = ggm::findKnotSpanIndex(uCount, p, surface->uKnots, uv.x);
-        uint32_t j = ggm::findKnotSpanIndex(vCount, q, surface->vKnots, uv.y);
-        double uscale = 1 / (surface->uKnots[i + 1] - surface->uKnots[i]);
-        double vscale = 1 / (surface->vKnots[j + 1] - surface->vKnots[j]);
-        size_t patchIndex = (i - p) * (vCount - q) + (j - q);
-        ggm::TRationalBezierSurface<Double4, double3> patch{patches + patchIndex * (p + 1) * (q + 1), p, q};
-        patch.getSecondDerivatives(
-            (uv.x - surface->uKnots[i]) * uscale, (uv.y - surface->vKnots[j]) * vscale, derivatives);
+        uint32_t i = ggm::findKnotSpanIndex(uCount, p, uKnots, uv.x);
+        uint32_t j = ggm::findKnotSpanIndex(vCount, q, vKnots, uv.y);
+        double uscale = 1 / (uKnots[i + 1] - uKnots[i]);
+        double vscale = 1 / (vKnots[j + 1] - vKnots[j]);
+        size_t patchIndex = size_t(i - p) * (vCount - q) + (j - q);
+        patches[patchIndex]->getSecondDerivatives(
+            (uv.x - uKnots[i]) * uscale, (uv.y - vKnots[j]) * vscale, derivatives);
         derivatives[0] = ggm::mul(uscale * uscale, derivatives[0]);
         derivatives[1] = ggm::mul(uscale * vscale, derivatives[1]);
         derivatives[2] = ggm::mul(vscale * vscale, derivatives[2]);
@@ -284,22 +261,33 @@ int main(int argc, char** argv) {
             if (count == 0) {
                 continue;
             }
-            DeviceSurface surface(face);
-            gpu::Buffer<double2> uvs(face.uvs.size());
-            gpu::Buffer<SampleMaximum> deviceMaxima(count);
+            auto [uCount, vCount] = face.getControlPointCounts();
             uint32_t p = face.uDegree, q = face.vDegree;
-            uint32_t uCount = static_cast<uint32_t>(face.uknots.size()) - p - 1;
-            uint32_t vCount = static_cast<uint32_t>(face.vknots.size()) - q - 1;
+            ValidationSurface surface{
+                face.ctrlpts.data(), face.weights.data(), face.uknots.data(), face.vknots.data(), uCount, vCount, p, q
+            };
+            auto deviceSurface = surface.toDevice();
+            if (!deviceSurface) {
+                throw std::runtime_error("Cannot upload GGM surface for face " + std::to_string(face.tag));
+            }
             size_t patchSize = size_t(p + 1) * (q + 1);
             bool constantWeights = std::all_of(
                 face.weights.begin(), face.weights.end(), [&](double w) { return w == face.weights.front(); });
-            std::vector<Double4> points(face.ctrlpts.size());
-            for (size_t i = 0; i < points.size(); ++i) {
-                auto point = face.ctrlpts[i];
-                double w = constantWeights ? 1 : face.weights[i];
-                points[i] = {w * point.x, w * point.y, w * point.z, w};
+            auto const* points = surface.getControlPoints();
+            std::vector<Double4> normalized;
+            if (constantWeights) {
+                normalized.reserve(face.ctrlpts.size());
+                for (auto point : face.ctrlpts) {
+                    normalized.push_back({point.x, point.y, point.z, 1});
+                }
+                points = normalized.data();
             }
-            std::vector<Double4> patches(size_t(uCount - p) * (vCount - q) * patchSize);
+
+            // findKnotSpanIndex skips empty spans. Keep the same cell indices for the host recheck.
+            size_t cellCount = size_t(uCount - p) * (vCount - q);
+            std::vector<Double4> patches(cellCount * patchSize);
+            std::vector<ggm::DeviceGeometry<BezierPatch>> owners(cellCount);
+            std::vector<BezierPatch*> pointers(cellCount);
             std::vector<double> Eu(size_t(p + 1) * (p + 1)), Ev(size_t(q + 1) * (q + 1));
             for (uint32_t i = p; i < uCount; ++i) {
                 if (face.uknots[i + 1] <= face.uknots[i]) {
@@ -311,7 +299,7 @@ int main(int argc, char** argv) {
                     }
                     size_t index = size_t(i - p) * (vCount - q) + (j - q);
                     ggm::extractBezierPatch(
-                        points.data(),
+                        points,
                         vCount,
                         face.uknots.data(),
                         int(p),
@@ -329,18 +317,23 @@ int main(int argc, char** argv) {
                             patches[index * patchSize + k].w = 1;
                         }
                     }
+                    owners[index] = BezierPatch{patches.data() + index * patchSize, p, q}.toDevice();
+                    if (!owners[index]) {
+                        throw std::runtime_error("Cannot upload Bezier patch for face " + std::to_string(face.tag));
+                    }
+                    pointers[index] = owners[index].get();
                 }
             }
-            gpu::Buffer<Double4> devicePatches(patches.size());
-            checkCuda(cudaMemcpy(
-                devicePatches.data(), patches.data(), patches.size() * sizeof(Double4), cudaMemcpyHostToDevice));
-            checkCuda(
-                cudaMemcpy(uvs.data(), face.uvs.data(), face.uvs.size() * sizeof(double2), cudaMemcpyHostToDevice));
+            gpu::Buffer<BezierPatch*> devicePatches(cellCount);
+            devicePatches.copyFromHost(pointers.data());
+            gpu::Buffer<double2> uvs(face.uvs.size());
+            uvs.copyFromHost(face.uvs.data());
+            gpu::Buffer<SampleMaximum> deviceMaxima(count);
             sampleDerivatives<<<static_cast<unsigned>((count + 127) / 128), 128>>>(
-                surface.data, uvs.data(), count, face.tag, devicePatches.data(), deviceMaxima.data());
+                deviceSurface.get(), uvs.data(), count, face.tag, devicePatches.data(), deviceMaxima.data());
+            CHECK_CUDA(cudaGetLastError());
             std::vector<SampleMaximum> maxima(count);
-            checkCuda(
-                cudaMemcpy(maxima.data(), deviceMaxima.data(), count * sizeof(SampleMaximum), cudaMemcpyDeviceToHost));
+            deviceMaxima.copyToHost(maxima.data());
             std::unordered_map<size_t, ReferencePatch> referencePatches;
             for (size_t triangle = 0; triangle < count; ++triangle) {
                 auto& maximum = maxima[triangle];
