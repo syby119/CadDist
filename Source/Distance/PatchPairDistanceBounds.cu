@@ -101,22 +101,25 @@ deBoorControls(Scalar4* points, Scalar const* knots, uint32_t span, uint32_t deg
 // Use the original homogeneous controls for bounds and final FW candidates.
 // The power-basis cache remains the inexpensive evaluator inside FW.
 static __device__ Scalar3 deBoorPoint(NurbsSurface const& surface, Scalar2 uv) {
-    uint32_t const uCount = surface.uCtrlptCnt;
-    uint32_t const vCount = surface.vCtrlptCnt;
-    uint32_t const pu = surface.uDegree;
-    uint32_t const pv = surface.vDegree;
-    uint32_t uSpan = ggm::findKnotSpanIndex(uCount, pu, surface.uKnots, uv.x);
-    uint32_t vSpan = ggm::findKnotSpanIndex(vCount, pv, surface.vKnots, uv.y);
+    uint32_t const uCount = surface.getUControlPointCount();
+    uint32_t const vCount = surface.getVControlPointCount();
+    uint32_t const pu = surface.getUDegree();
+    uint32_t const pv = surface.getVDegree();
+    auto const* uKnots = surface.getUKnots();
+    auto const* vKnots = surface.getVKnots();
+    auto const* ctrlpts = surface.getControlPoints();
+    uint32_t uSpan = ggm::findKnotSpanIndex(uCount, pu, uKnots, uv.x);
+    uint32_t vSpan = ggm::findKnotSpanIndex(vCount, pv, vKnots, uv.y);
     auto* rows = static_cast<Scalar4*>(alloca((size_t(pu) + pv + 2) * sizeof(Scalar4)));
     auto* columns = rows + pu + 1;
     for (uint32_t i = 0; i <= pu; ++i) {
         for (uint32_t j = 0; j <= pv; ++j) {
-            columns[j] = surface.ctrlpts[size_t(uSpan - pu + i) * vCount + vSpan - pv + j];
+            columns[j] = ctrlpts[size_t(uSpan - pu + i) * vCount + vSpan - pv + j];
         }
-        deBoorControls(columns, surface.vKnots, vSpan, pv, uv.y);
+        deBoorControls(columns, vKnots, vSpan, pv, uv.y);
         rows[i] = columns[pv];
     }
-    deBoorControls(rows, surface.uKnots, uSpan, pu, uv.x);
+    deBoorControls(rows, uKnots, uSpan, pu, uv.x);
     auto point = rows[pu];
     return {point.x / point.w, point.y / point.w, point.z / point.w};
 }
@@ -228,17 +231,19 @@ static __device__ PatchPairBoundsStatus loadPatch(
     patch.surface = model.surfaces[surfaceIndex];
     patch.domain = domain;
     auto const* s = patch.surface;
-    uint32_t const uCount = s->uCtrlptCnt;
-    uint32_t const vCount = s->vCtrlptCnt;
-    uint32_t const pu = s->uDegree;
-    uint32_t const pv = s->vDegree;
+    uint32_t const uCount = s->getUControlPointCount();
+    uint32_t const vCount = s->getVControlPointCount();
+    uint32_t const pu = s->getUDegree();
+    uint32_t const pv = s->getVDegree();
+    auto const* uKnots = s->getUKnots();
+    auto const* vKnots = s->getVKnots();
     for (int i = 0; i < 3; ++i) {
         patch.baseUvs[i] = model.uvs[3 * size_t(index) + i];
         if (!finite(patch.baseUvs[i])) {
             return PatchPairBoundsStatus::InvalidInput;
         }
         auto uv = patch.baseUvs[i];
-        if (uv.x < s->uKnots[pu] || uv.x > s->uKnots[uCount] || uv.y < s->vKnots[pv] || uv.y > s->vKnots[vCount]) {
+        if (uv.x < uKnots[pu] || uv.x > uKnots[uCount] || uv.y < vKnots[pv] || uv.y > vKnots[vCount]) {
             return PatchPairBoundsStatus::InvalidInput;
         }
     }
