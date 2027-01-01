@@ -5,10 +5,11 @@
 #include "Gpu/Utility.h"
 #include "Gpu/Stream.h"
 #include "Gpu/Buffer/Buffer.h"
-#include "App/NurbsSurface.h"
+#include "Type.h"
 #include "PrecisionSupport.h"
 
 #include <GGM/Algorithm/Distance/TriangleTriangleDistance.h>
+#include <GGM/Common/DeviceGeometry.h>
 
 #include <array>
 #include <cmath>
@@ -44,6 +45,11 @@ struct TestPatch {
     uint32_t vCount = 3;
     std::array<Scalar, 6> uKnots{{2, 2, 2, 4, 4, 4}};
     std::array<Scalar, 6> vKnots{{-1, -1, -1, 2, 2, 2}};
+
+    NurbsSurface makeSurface() const {
+        Scalar const weights[]{1, 1, 1, 1, 1, 1, 1, 1, 1};
+        return {controls.data(), weights, uKnots.data(), vKnots.data(), uCount, vCount, uCount - 1, vCount - 1};
+    }
 };
 
 static TestPatch affine(Scalar3 origin, Scalar3 du, Scalar3 dv) {
@@ -58,7 +64,7 @@ static TestPatch affine(Scalar3 origin, Scalar3 du, Scalar3 dv) {
 }
 
 struct Model {
-    std::vector<NurbsSurface*> surfaces;
+    std::vector<ggm::DeviceGeometry<NurbsSurface>> surfaces;
     gpu::Buffer<Scalar2> uvs;
     gpu::Buffer<int> indices;
     gpu::Buffer<Scalar3> bounds;
@@ -69,56 +75,31 @@ struct Model {
         , indices(patches.size())
         , bounds(patches.size())
         , nurbs(patches.size()) {
-        try {
-            std::vector<Scalar2> hostUvs;
-            std::vector<int> hostIndices;
-            std::vector<Scalar3> hostBounds;
-            Scalar weights[]{1, 1, 1, 1, 1, 1, 1, 1, 1};
-            for (auto const& patch : patches) {
-                auto* surface = createNurbsSurface(
-                    patch.controls.data(),
-                    patch.uCount,
-                    patch.vCount,
-                    weights,
-                    patch.uKnots.data(),
-                    2 * patch.uCount,
-                    patch.vKnots.data(),
-                    2 * patch.vCount);
-                require(surface != nullptr, "Cannot create test surface");
-                hostIndices.push_back(static_cast<int>(surfaces.size()));
-                surfaces.push_back(surface);
-                hostBounds.push_back(patch.bounds);
-                hostUvs.insert(hostUvs.end(), patch.uvs.begin(), patch.uvs.end());
-            }
-            CHECK_CUDA(
-                cudaMemcpy(uvs.data(), hostUvs.data(), hostUvs.size() * sizeof(Scalar2), cudaMemcpyHostToDevice));
-            CHECK_CUDA(cudaMemcpy(
-                indices.data(), hostIndices.data(), hostIndices.size() * sizeof(int), cudaMemcpyHostToDevice));
-            CHECK_CUDA(cudaMemcpy(
-                bounds.data(), hostBounds.data(), hostBounds.size() * sizeof(Scalar3), cudaMemcpyHostToDevice));
-            CHECK_CUDA(cudaMemcpy(
-                nurbs.data(), surfaces.data(), surfaces.size() * sizeof(NurbsSurface*), cudaMemcpyHostToDevice));
-            m_data = {
-                .surfaces = nurbs.data(),
-                .surfaceCount = static_cast<int>(surfaces.size()),
-                .uvs = uvs.data(),
-                .secondDerivativeBounds = bounds.data(),
-                .triangleToSurface = indices.data(),
-                .triangleCount = static_cast<int>(surfaces.size())
-            };
+        std::vector<Scalar2> hostUvs;
+        std::vector<int> hostIndices;
+        std::vector<Scalar3> hostBounds;
+        std::vector<NurbsSurface*> pointers;
+        for (auto const& patch : patches) {
+            auto surface = patch.makeSurface().toDevice();
+            require(surface != nullptr, "Cannot upload test surface");
+            hostIndices.push_back(static_cast<int>(surfaces.size()));
+            pointers.push_back(surface.get());
+            surfaces.push_back(std::move(surface));
+            hostBounds.push_back(patch.bounds);
+            hostUvs.insert(hostUvs.end(), patch.uvs.begin(), patch.uvs.end());
         }
-        catch (...) {
-            for (auto* surface : surfaces) {
-                NurbsSurface::destroy(surface);
-            }
-            throw;
-        }
-    }
-
-    ~Model() {
-        for (auto* surface : surfaces) {
-            NurbsSurface::destroy(surface);
-        }
+        uvs.copyFromHost(hostUvs.data());
+        indices.copyFromHost(hostIndices.data());
+        bounds.copyFromHost(hostBounds.data());
+        nurbs.copyFromHost(pointers.data());
+        m_data = {
+            .surfaces = nurbs.data(),
+            .surfaceCount = static_cast<int>(surfaces.size()),
+            .uvs = uvs.data(),
+            .secondDerivativeBounds = bounds.data(),
+            .triangleToSurface = indices.data(),
+            .triangleCount = static_cast<int>(surfaces.size())
+        };
     }
 
     ModelData const& data() const noexcept {
@@ -156,23 +137,25 @@ __device__ static void deBoor(Double4* points, Scalar const* knots, uint32_t spa
 __device__ static double3 pointAt(ModelData model, int triangle, Scalar2 bary) {
     auto uv = uvAt(model.uvs + 3 * triangle, bary);
     auto const& surface = *model.surfaces[model.triangleToSurface[triangle]];
-    uint32_t const uCount = surface.uCtrlptCnt;
-    uint32_t const vCount = surface.vCtrlptCnt;
-    uint32_t const pu = surface.uDegree;
-    uint32_t const pv = surface.vDegree;
-    uint32_t uSpan = ggm::findKnotSpanIndex(uCount, pu, surface.uKnots, uv.x);
-    uint32_t vSpan = ggm::findKnotSpanIndex(vCount, pv, surface.vKnots, uv.y);
+    uint32_t const uCount = surface.getUControlPointCount();
+    uint32_t const vCount = surface.getVControlPointCount();
+    uint32_t const pu = surface.getUDegree();
+    uint32_t const pv = surface.getVDegree();
+    auto const* uKnots = surface.getUKnots();
+    auto const* vKnots = surface.getVKnots();
+    uint32_t uSpan = ggm::findKnotSpanIndex(uCount, pu, uKnots, uv.x);
+    uint32_t vSpan = ggm::findKnotSpanIndex(vCount, pv, vKnots, uv.y);
     auto* uPoints = static_cast<Double4*>(alloca((size_t(pu) + pv + 2) * sizeof(Double4)));
     auto* vPoints = uPoints + pu + 1;
     for (uint32_t i = 0; i <= pu; ++i) {
         for (uint32_t j = 0; j <= pv; ++j) {
-            auto p = surface.ctrlpts[size_t(uSpan - pu + i) * vCount + vSpan - pv + j];
+            auto p = surface.getControlPoints()[size_t(uSpan - pu + i) * vCount + vSpan - pv + j];
             vPoints[j] = {double(p.x), double(p.y), double(p.z), double(p.w)};
         }
-        deBoor(vPoints, surface.vKnots, vSpan, pv, uv.y);
+        deBoor(vPoints, vKnots, vSpan, pv, uv.y);
         uPoints[i] = vPoints[pv];
     }
-    deBoor(uPoints, surface.uKnots, uSpan, pu, uv.x);
+    deBoor(uPoints, uKnots, uSpan, pu, uv.x);
     auto p = uPoints[pu];
     return {p.x / p.w, p.y / p.w, p.z / p.w};
 }
@@ -556,16 +539,17 @@ static void curvedTest(Model const& model) {
 
 static void powerCacheIsolationTest() {
     Model a({affine({0, 0, 0}, {1, 0, 0}, {0, 1, 0})});
-    Model b({affine({0, 0, 3}, {1, 0, 0}, {0, 1, 0})});
-    NurbsSurface surface;
-    CHECK_CUDA(cudaMemcpy(&surface, b.surfaces[0], sizeof(surface), cudaMemcpyDeviceToHost));
-    Scalar4 constant;
-    CHECK_CUDA(cudaMemcpy(&constant, surface.coefs, sizeof(constant), cudaMemcpyDeviceToHost));
-    // Make the approximate evaluator report separation 1 instead of 3. The
-    // original controls still define the plane at z=3, so bounds must ignore
-    // this deliberately inaccurate cache while FW continues to use it.
-    constant.z -= 2 * constant.w;
-    CHECK_CUDA(cudaMemcpy(surface.coefs, &constant, sizeof(constant), cudaMemcpyHostToDevice));
+    // At the u=4 edge the last control row gives z=3. A large first row
+    // makes the power coefficients lose that offset by cancellation.
+    auto patch = affine({0, 0, 3}, {0, 0, 0}, {0, 1, 0});
+    Scalar const far = std::ldexp(Scalar(1), std::numeric_limits<Scalar>::digits + 5);
+    for (int j = 0; j < 3; ++j) {
+        patch.controls[j].z = far;
+        patch.uvs[j].x = 4;
+    }
+    patch.bounds.x = far;
+    require(patch.makeSurface().getPoint(4, -1).z != 3, "Expected cancellation in the power cache");
+    Model b({patch});
     SurfacePatchPair pair{root(0), root(0)};
     for (int budget : {0, 50}) {
         auto result = evaluate({pair}, a.data(), b.data(), budget)[0];
