@@ -32,6 +32,8 @@ Linux 或 WSL2 可使用 `linux-gcc-release` 预设。Visual Studio 多配置生
 
 默认使用单精度、CUDA 架构 `86`。在配置时可用 `-DCADDIST_USE_DOUBLE=ON` 切换到双精度，
 用 `-DCMAKE_CUDA_ARCHITECTURES=native` 为本机 GPU 编译。
+读取 IBrep2 时，GGM 在 CPU 上按查询精度构造 NURBS 曲面并生成幂基系数，再通过 `toDevice()` 上传。
+计算距离上下界时，CadDist 直接对原始齐次控制点做 de Boor 求值。
 
 ## 查询
 
@@ -129,8 +131,8 @@ if (surfaceType(patch.surface) == Plane::type) {
 }
 ```
 
-返回的点已在模型坐标系中。使用 GGM 圆锥面时，将 CadUntrim 的母线参数 `v` 换算成轴向高度
-`v * cos(cone->semiAngle)`。周期 B 样条按一个完整周期展开，跨周期求值时需将参数折回该周期。
+返回的点已在模型坐标系中。GGM 0.6.0 和 CadUntrim 的圆锥面都沿母线度量 `v`，可直接使用原始参数。
+周期 B 样条按一个完整周期展开，跨周期求值时需将参数折回该周期。
 当前 `DistanceQueryApp` 仍以 IBrep2 为输入。
 
 ## 工具
