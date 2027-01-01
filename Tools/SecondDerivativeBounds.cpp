@@ -15,7 +15,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
-#include <type_traits>
+#include <utility>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -70,79 +70,62 @@ static double clampParameter(double value, double lower, double upper) {
 // traverses. Keep the original GGM Bernstein calculations, but omit those
 // outside cells when continuity guarantees the same boundary surface value.
 // Degenerate triangles and potentially discontinuous knots retain both sides.
-template <typename Surface>
-static bool patchInteriorBounds(Surface const& surface, double2 a, double2 b, double2 c, double3& result) {
-    using Scalar = typename Surface::Scalar;
+template <typename Control>
+static bool patchInteriorBounds(
+    std::vector<Control> const& points,
+    std::vector<long double> const& uKnots,
+    std::vector<long double> const& vKnots,
+    int p,
+    int q,
+    double2 a,
+    double2 b,
+    double2 c,
+    double3& result) {
+    using Scalar = long double;
     using Impl = ggm::detail::surface_derivative_bounds2::Implementation<Scalar, BoundsPoint3>;
-    using Base = typename Impl::Base;
+    using Base = Impl::Base;
     long double area = (static_cast<long double>(b.x) - a.x) * (static_cast<long double>(c.y) - a.y) -
                        (static_cast<long double>(b.y) - a.y) * (static_cast<long double>(c.x) - a.x);
-    if (area == 0) {
-        Scalar uu{}, uv{}, vv{};
-        bool succeeded = ggm::getSurfaceSecondDerivativeBounds2(surface, a.x, a.y, b.x, b.y, c.x, c.y, uu, uv, vv);
-        result = {roundBoundUp(uu), roundBoundUp(uv), roundBoundUp(vv)};
-        return succeeded;
-    }
-    typename Impl::Polygon triangle{{a.x, a.y}, {b.x, b.y}, {c.x, c.y}};
+    Impl::Polygon triangle{{a.x, a.y}, {b.x, b.y}, {c.x, c.y}};
     auto box = Impl::bounds(triangle);
-    uint32_t const uCount = surface.uCtrlptCnt;
-    uint32_t const vCount = surface.vCtrlptCnt;
-    int const p = int(surface.uDegree);
-    int const q = int(surface.vDegree);
-    uint32_t const uKnotCount = surface.getUKnotCount();
-    uint32_t const vKnotCount = surface.getVKnotCount();
-    auto continuous = [](Scalar const* knots, uint32_t count, int degree, Scalar knot) {
+    int const uCount = int(uKnots.size()) - p - 1;
+    int const vCount = int(vKnots.size()) - q - 1;
+    auto continuous = [](auto const& knots, int degree, Scalar knot) {
         // A float query rounds both the UV endpoint and this equal knot to
         // exactly the same value. Do not use the one-sided simplification if
         // rounding merges neighboring knots into a discontinuity, however.
-        return std::count(knots, knots + count, knot) <= degree &&
-               std::count_if(knots, knots + count, [knot](Scalar x) { return float(x) == float(knot); }) <= degree;
+        return std::count(knots.begin(), knots.end(), knot) <= degree &&
+               std::count_if(knots.begin(), knots.end(), [knot](Scalar x) { return float(x) == float(knot); }) <=
+                   degree;
     };
-    auto outsideAtContinuousBoundary = [&](Scalar lower,
-                                           Scalar upper,
-                                           Scalar queryLower,
-                                           Scalar queryUpper,
-                                           Scalar const* knots,
-                                           uint32_t count,
-                                           int degree) {
-        return (upper == queryLower && continuous(knots, count, degree, upper)) ||
-               (lower == queryUpper && continuous(knots, count, degree, lower));
-    };
+    auto outsideAtContinuousBoundary =
+        [&](Scalar lower, Scalar upper, Scalar queryLower, Scalar queryUpper, auto const& knots, int degree) {
+            return area != 0 && ((upper == queryLower && continuous(knots, degree, upper)) ||
+                                 (lower == queryUpper && continuous(knots, degree, lower)));
+        };
     std::vector<Scalar> eu(size_t(p + 1) * (p + 1)), ev(size_t(q + 1) * (q + 1));
-    using Control = std::remove_pointer_t<decltype(surface.ctrlpts)>;
     auto controls = std::make_unique<Control[]>(size_t(p + 1) * (q + 1));
-    typename Impl::ABCBounds aggregate;
+    Impl::ABCBounds aggregate;
     bool found = false;
-    for (int u = p; u < int(uCount); ++u) {
-        Scalar u0 = surface.uKnots[u], u1 = surface.uKnots[u + 1];
-        if (u1 <= u0 || u1 < box.u0 || u0 > box.u1 ||
-            outsideAtContinuousBoundary(u0, u1, box.u0, box.u1, surface.uKnots, uKnotCount, p)) {
+    for (int u = p; u < uCount; ++u) {
+        Scalar u0 = uKnots[u], u1 = uKnots[u + 1];
+        if (u1 <= u0 || u1 < box.u0 || u0 > box.u1 || outsideAtContinuousBoundary(u0, u1, box.u0, box.u1, uKnots, p)) {
             continue;
         }
-        for (int v = q; v < int(vCount); ++v) {
-            Scalar v0 = surface.vKnots[v], v1 = surface.vKnots[v + 1];
+        for (int v = q; v < vCount; ++v) {
+            Scalar v0 = vKnots[v], v1 = vKnots[v + 1];
             if (v1 <= v0 || v1 < box.v0 || v0 > box.v1 ||
-                outsideAtContinuousBoundary(v0, v1, box.v0, box.v1, surface.vKnots, vKnotCount, q)) {
+                outsideAtContinuousBoundary(v0, v1, box.v0, box.v1, vKnots, q)) {
                 continue;
             }
-            typename Impl::Rect cell{u0, u1, v0, v1};
+            Impl::Rect cell{u0, u1, v0, v1};
             auto intersection = Impl::clipPolygon(triangle, cell);
             if (intersection.empty()) {
                 continue;
             }
             ggm::extractBezierPatch(
-                surface.ctrlpts,
-                vCount,
-                surface.uKnots,
-                p,
-                u,
-                surface.vKnots,
-                q,
-                v,
-                eu.data(),
-                ev.data(),
-                controls.get());
-            typename Impl::template TensorNet<BoundsPoint3> x(p, q);
+                points.data(), vCount, uKnots.data(), p, u, vKnots.data(), q, v, eu.data(), ev.data(), controls.get());
+            Impl::TensorNet<BoundsPoint3> x(p, q);
             for (size_t i = 0; i < x.values.size(); ++i) {
                 auto point = controls[i];
                 if (!Base::isFiniteControlPoint(point)) {
@@ -150,10 +133,10 @@ static bool patchInteriorBounds(Surface const& surface, double2 a, double2 b, do
                 }
                 x.values[i] = {point.x, point.y, point.z};
             }
-            typename Impl::ABCBounds local;
+            Impl::ABCBounds local;
             bool succeeded;
             if constexpr (ggm::Vec4Like<Control>) {
-                typename Impl::template TensorNet<Scalar> w(p, q);
+                Impl::TensorNet<Scalar> w(p, q);
                 for (size_t i = 0; i < w.values.size(); ++i) {
                     w.values[i] = controls[i].w;
                 }
@@ -202,39 +185,34 @@ std::vector<double3> computeSecondDerivativeBounds(BRepFace& face) {
         throw std::runtime_error("Invalid triangle/UV counts for derivative bounds");
     }
 
-    std::vector<BoundsPoint4> homogeneous(face.ctrlpts.size());
-    std::vector<BoundsPoint3> polynomialControls(face.ctrlpts.size());
-    for (size_t i = 0; i < homogeneous.size(); ++i) {
+    // Equal weights cancel exactly. Only build the control net used by the bounds calculation.
+    bool constantWeights =
+        std::all_of(face.weights.begin(), face.weights.end(), [&](double w) { return w == face.weights.front(); });
+    std::vector<BoundsPoint4> homogeneous(constantWeights ? 0 : face.ctrlpts.size());
+    std::vector<BoundsPoint3> polynomial(constantWeights ? face.ctrlpts.size() : 0);
+    for (size_t i = 0; i < face.ctrlpts.size(); ++i) {
         auto p = face.ctrlpts[i];
         double w = face.weights[i];
         if (!std::isfinite(w) || !(w > 0) || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
             !std::isfinite(w * p.x) || !std::isfinite(w * p.y) || !std::isfinite(w * p.z)) {
             throw std::runtime_error("Derivative bounds require finite control points and positive finite weights");
         }
-        long double extendedWeight = w;
-        homogeneous[i] = {extendedWeight * p.x, extendedWeight * p.y, extendedWeight * p.z, extendedWeight};
-        polynomialControls[i] = {p.x, p.y, p.z};
+        if (constantWeights) {
+            polynomial[i] = {p.x, p.y, p.z};
+        }
+        else {
+            long double extendedWeight = w;
+            homogeneous[i] = {extendedWeight * p.x, extendedWeight * p.y, extendedWeight * p.z, extendedWeight};
+        }
     }
     for (auto& uv : face.uvs) {
         uv.x = clampParameter(uv.x, face.uknots[face.uDegree], face.uknots[uCount]);
         uv.y = clampParameter(uv.y, face.vknots[face.vDegree], face.vknots[vCount]);
     }
 
-    // GGM's bounds API reads host arrays directly; no GPU surface or evaluation cache is needed.
+    // Extract each cell directly, including both sides of fully repeated interior knots.
     std::vector<long double> uKnots(face.uknots.begin(), face.uknots.end());
     std::vector<long double> vKnots(face.vknots.begin(), face.vknots.end());
-    ggm::TRationalBsplineSurface<BoundsPoint4, BoundsPoint3> const surface{
-        homogeneous.data(), nullptr, uKnots.data(), vKnots.data(), uCount, vCount, face.uDegree, face.vDegree
-    };
-
-    // Equal weights cancel exactly: use GGM's polynomial overload instead of
-    // building the much higher-degree rational quotient-rule numerator nets.
-    bool constantWeights =
-        std::all_of(face.weights.begin(), face.weights.end(), [&](double w) { return w == face.weights.front(); });
-    ggm::TBsplineSurface<BoundsPoint3> const polynomial{
-        polynomialControls.data(), nullptr, uKnots.data(), vKnots.data(), uCount, vCount, face.uDegree, face.vDegree
-    };
-
     std::vector<double3> bounds(face.uvs.size() / 3);
     std::atomic<size_t> failedTriangle{bounds.size()};
     std::exception_ptr failure;
@@ -250,9 +228,11 @@ std::vector<double3> computeSecondDerivativeBounds(BRepFace& face) {
             auto b = face.uvs[3 * i + 1];
             auto c = face.uvs[3 * i + 2];
             auto& bound = bounds[i];
-            bool succeeded = constantWeights ? patchInteriorBounds(polynomial, a, b, c, bound)
-                                             : patchInteriorBounds(surface, a, b, c, bound);
-            if (!succeeded) {
+            auto compute = [&](auto const& points) {
+                return patchInteriorBounds(
+                    points, uKnots, vKnots, int(face.uDegree), int(face.vDegree), a, b, c, bound);
+            };
+            if (!(constantWeights ? compute(polynomial) : compute(homogeneous))) {
                 failedTriangle.store(i);
             }
         }
