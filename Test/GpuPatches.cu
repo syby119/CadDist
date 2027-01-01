@@ -186,7 +186,8 @@ static void checkSurfaces() {
     surface.a = 3;
     add({Kind::Cylinder, surface}, ggm::SurfaceType::Cylinder, {3, 0, 1});
     surface.b = std::atan(0.5);
-    add({Kind::Cone, surface}, ggm::SurfaceType::Cone, {3.5, 0, 1});
+    // CadUntrim and GGM both measure v along the cone's generator.
+    add({Kind::Cone, surface}, ggm::SurfaceType::Cone, {3 + std::sin(surface.b), 0, std::cos(surface.b)});
     add({Kind::Sphere, surface}, ggm::SurfaceType::Sphere, {3, 0, 0});
     surface.b = 1;
     add({Kind::Torus, surface}, ggm::SurfaceType::Torus, {3, 0, 1});

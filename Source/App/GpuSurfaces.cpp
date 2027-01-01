@@ -2,6 +2,7 @@
 #include "App/CadUntrimModel.h"
 #include "Type.h"
 
+#include <GGM/Common/DeviceGeometry.h>
 #include <GGM/Surface/BezierSurface.h>
 #include <GGM/Surface/BsplineSurface.h>
 #include <GGM/Surface/Cone.h>
@@ -53,7 +54,7 @@ std::vector<double> expandKnots(SplineAxis const& axis) {
     return extended;
 }
 
-uint64_t uploadSpline(Face const& face, Geometry const& geometry, auto const& own) {
+uint64_t uploadSpline(Face const& face, Geometry const& geometry, auto const& upload) {
     auto const& net = std::get<ControlNet>(geometry.data);
     bool rational = std::any_of(net.poles.begin(), net.poles.end(), [](auto const& p) { return p.weight != 1; });
     auto u = expandKnots(net.u);
@@ -77,24 +78,22 @@ uint64_t uploadSpline(Face const& face, Geometry const& geometry, auto const& ow
     if (geometry.kind == Kind::BezierSurface) {
         if (rational) {
             using Surface = ggm::TRationalBezierSurface<Double4, double3>;
-            return own(Surface::create(points.data(), weights.data(), net.u.degree, net.v.degree));
+            return upload(Surface{points.data(), weights.data(), net.u.degree, net.v.degree});
         }
         using Surface = ggm::TBezierSurface<double3>;
-        return own(Surface::create(points.data(), net.u.degree, net.v.degree));
+        return upload(Surface{points.data(), net.u.degree, net.v.degree});
     }
-    auto ku = static_cast<uint32_t>(u.size());
-    auto kv = static_cast<uint32_t>(v.size());
     if (rational) {
         using Surface = ggm::TRationalBsplineSurface<Double4, double3>;
-        return own(Surface::create(points.data(), nu, nv, weights.data(), u.data(), ku, v.data(), kv));
+        return upload(Surface{points.data(), weights.data(), u.data(), v.data(), nu, nv, net.u.degree, net.v.degree});
     }
     using Surface = ggm::TBsplineSurface<double3>;
-    return own(Surface::create(points.data(), nu, nv, u.data(), ku, v.data(), kv));
+    return upload(Surface{points.data(), u.data(), v.data(), nu, nv, net.u.degree, net.v.degree});
 }
 
-uint64_t uploadSurface(Face const& face, Geometry const& geometry, auto const& own) {
+uint64_t uploadSurface(Face const& face, Geometry const& geometry, auto const& upload) {
     if (geometry.kind == Kind::BezierSurface || geometry.kind == Kind::BSplineSurface) {
-        return uploadSpline(face, geometry, own);
+        return uploadSpline(face, geometry, upload);
     }
     auto const& s = std::get<AnalyticSurface>(geometry.data);
     ggm::TCoordinateSystem<double3> frame{
@@ -105,15 +104,15 @@ uint64_t uploadSurface(Face const& face, Geometry const& geometry, auto const& o
     };
     switch (geometry.kind) {
     case Kind::Plane:
-        return own(ggm::TPlane<double3>::create(frame));
+        return upload(ggm::TPlane<double3>{frame});
     case Kind::Cylinder:
-        return own(ggm::TCylinder<double3>::create(frame, s.a));
+        return upload(ggm::TCylinder<double3>{frame, s.a});
     case Kind::Cone:
-        return own(ggm::TCone<double3>::create(frame, s.a, s.b));
+        return upload(ggm::TCone<double3>{frame, s.a, s.b});
     case Kind::Sphere:
-        return own(ggm::TSphere<double3>::create(frame, s.a));
+        return upload(ggm::TSphere<double3>{frame, s.a});
     case Kind::Torus:
-        return own(ggm::TTorus<double3>::create(frame, s.b, s.a));
+        return upload(ggm::TTorus<double3>{frame, s.b, s.a});
     default:
         throw std::invalid_argument("Invalid patch support surface");
     }
@@ -121,19 +120,22 @@ uint64_t uploadSurface(Face const& face, Geometry const& geometry, auto const& o
 } // namespace
 
 std::vector<uint64_t> GpuPatches::uploadSurfaces(CadUntrimModel const& model) {
-    auto own = [this]<class T>(T* ptr) {
-        if (!ptr) {
-            throw std::runtime_error("Failed to create GGM surface");
+    auto upload = [this]<class T>(T const& surface) {
+        auto device = surface.toDevice();
+        if (!device) {
+            throw std::runtime_error("Failed to upload GGM surface");
         }
-        m_surfaces.push_back(OwnedSurface{ptr, [](void* p) { T::destroy(static_cast<T*>(p)); }});
-        return packSurface(ptr);
+        auto tagged = packSurface(device.get());
+        m_surfaces.push_back(
+            OwnedSurface{device.release(), [](void* p) { ggm::DeviceDeleter<T>{}(static_cast<T*>(p)); }});
+        return tagged;
     };
 
     m_surfaces.reserve(model.faces.size());
     std::vector<uint64_t> surfaces;
     surfaces.reserve(model.faces.size());
     for (auto const& face : model.faces) {
-        surfaces.push_back(uploadSurface(face, model.geometry.at(face.surface), own));
+        surfaces.push_back(uploadSurface(face, model.geometry.at(face.surface), upload));
     }
     return surfaces;
 }
