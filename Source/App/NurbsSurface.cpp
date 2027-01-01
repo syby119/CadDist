@@ -1,29 +1,30 @@
 #include "NurbsSurface.h"
 #include "App/BrepFace.h"
-#include "Gpu/Utility.h"
-#include "Gpu/Buffer/Buffer.h"
 
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-NurbsSurface* createNurbsSurface(BRepFace const& face) {
-    auto knotCount = [&](std::vector<double> const& knots, uint32_t degree) {
+std::pair<uint32_t, uint32_t> BRepFace::getControlPointCounts() const {
+    auto count = [this](std::vector<double> const& knots, uint32_t degree) {
         if (knots.size() <= size_t(degree) + 1 || knots.size() > std::numeric_limits<uint32_t>::max()) {
-            throw std::runtime_error("Invalid knot counts for face " + std::to_string(face.tag));
+            throw std::runtime_error("Invalid knot counts for face " + std::to_string(tag));
         }
-        return static_cast<uint32_t>(knots.size());
+        return static_cast<uint32_t>(knots.size()) - degree - 1;
     };
-    uint32_t uKnotCount = knotCount(face.uknots, face.uDegree);
-    uint32_t vKnotCount = knotCount(face.vknots, face.vDegree);
-    uint32_t uCount = uKnotCount - face.uDegree - 1;
-    uint32_t vCount = vKnotCount - face.vDegree - 1;
-    if (face.ctrlpts.size() != size_t(uCount) * vCount || face.weights.size() != face.ctrlpts.size()) {
-        throw std::runtime_error("Invalid control point or weight counts for face " + std::to_string(face.tag));
+    uint32_t uCount = count(uknots, uDegree);
+    uint32_t vCount = count(vknots, vDegree);
+    if (ctrlpts.size() != size_t(uCount) * vCount || ctrlpts.size() > std::numeric_limits<uint32_t>::max() ||
+        weights.size() != ctrlpts.size()) {
+        throw std::runtime_error("Invalid control point or weight counts for face " + std::to_string(tag));
     }
+    return {uCount, vCount};
+}
 
-    // IBrep stores doubles. Only float queries need rounded upload buffers.
+NurbsSurface makeNurbsSurface(BRepFace const& face) {
+    auto [uCount, vCount] = face.getControlPointCounts();
+    // GGM copies the arrays and computes the power coefficients in the query precision.
 #if CADDIST_USE_DOUBLE
     auto const& points = face.ctrlpts;
     auto const& weights = face.weights;
@@ -47,55 +48,5 @@ NurbsSurface* createNurbsSurface(BRepFace const& face) {
     auto uKnots = toScalars(face.uknots);
     auto vKnots = toScalars(face.vknots);
 #endif
-    return createNurbsSurface(
-        points.data(), uCount, vCount, weights.data(), uKnots.data(), uKnotCount, vKnots.data(), vKnotCount);
-}
-
-NurbsSurface* createNurbsSurface(
-    Scalar3 const* controlPoints,
-    uint32_t uCount,
-    uint32_t vCount,
-    Scalar const* weights,
-    Scalar const* uKnots,
-    uint32_t uKnotCount,
-    Scalar const* vKnots,
-    uint32_t vKnotCount) {
-    OwnedNurbsSurface surface(
-        NurbsSurface::create(controlPoints, uCount, vCount, weights, uKnots, uKnotCount, vKnots, vKnotCount));
-#if !CADDIST_USE_DOUBLE
-    if (!surface) {
-        return nullptr;
-    }
-    std::vector<Double4> points(size_t(uCount) * vCount);
-    for (size_t i = 0; i < points.size(); ++i) {
-        // Match the selected-precision homogeneous control points exactly.
-        Scalar w = weights[i];
-        points[i] = {
-            double(w * controlPoints[i].x), double(w * controlPoints[i].y), double(w * controlPoints[i].z), double(w)
-        };
-    }
-    std::vector<double> ku(uKnots, uKnots + uKnotCount);
-    std::vector<double> kv(vKnots, vKnots + vKnotCount);
-    NurbsSurface host;
-    CHECK_CUDA(cudaMemcpy(&host, surface.get(), sizeof(host), cudaMemcpyDeviceToHost));
-    size_t const pu = host.uDegree;
-    size_t const pv = host.vDegree;
-    size_t const count = (pu + 1) * (pv + 1) * (uCount - pu) * (vCount - pv);
-    auto coefficients = gpu::Buffer<Double4>::adopt(
-        ggm::calcBsplineCoefficientMatrices(
-            points.data(), uCount, vCount, ku.data(), uKnotCount, kv.data(), vKnotCount),
-        count);
-    if (!coefficients) {
-        throw std::runtime_error("Cannot construct NURBS coefficient cache");
-    }
-    std::vector<Double4> hostCoefficients(count);
-    std::vector<Scalar4> selected(count);
-    coefficients.copyToHost(hostCoefficients.data());
-    for (size_t i = 0; i < count; ++i) {
-        auto c = hostCoefficients[i];
-        selected[i] = {Scalar(c.x), Scalar(c.y), Scalar(c.z), Scalar(c.w)};
-    }
-    CHECK_CUDA(cudaMemcpy(host.coefs, selected.data(), count * sizeof(Scalar4), cudaMemcpyHostToDevice));
-#endif
-    return surface.release();
+    return {points.data(), weights.data(), uKnots.data(), vKnots.data(), uCount, vCount, face.uDegree, face.vDegree};
 }

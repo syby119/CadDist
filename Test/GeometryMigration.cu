@@ -109,6 +109,24 @@ static std::string readFixture(char const* path) {
 static void checkMalformedFaces() {
     char const* path = "reader.ibrep2";
     writePlane(path, 0);
+    auto face = loadBrepModel(path).front();
+    auto checkDimensions = [](BRepFace const& invalid) {
+        try {
+            makeNurbsSurface(invalid);
+        }
+        catch (std::runtime_error const&) {
+            return;
+        }
+        throw std::runtime_error("Inconsistent IBrep array sizes accepted");
+    };
+    auto invalidFace = face;
+    invalidFace.weights.pop_back();
+    checkDimensions(invalidFace);
+    invalidFace.ctrlpts.pop_back();
+    checkDimensions(invalidFace);
+    face.uknots.clear();
+    checkDimensions(face);
+
     auto original = readFixture(path);
     auto checkRejected = [path](std::string const& contents) {
         require(bool(std::ofstream(path) << contents), "Cannot write malformed face");
@@ -499,22 +517,26 @@ static void checkLocalObbPruning() {
         "Local warm start evaluated invalid UVs before Global could report invalid input");
 }
 
-static __global__ void evaluate(NurbsSurface* surface, Scalar3* results) {
+static __global__ void evaluate(NurbsSurface const* surface, Scalar3* results) {
     int i = threadIdx.x;
     Scalar u = 2 + Scalar(i); // lower endpoint, interior, upper endpoint
     surface->getDerivativesLessEqualTwo(u, 0.5, results + i * 6);
 }
 
 static void checkSurface() {
-    Scalar3 const points[]{{0, 0, 0}, {0, 2, 0}, {2, 0, 0}, {2, 2, 0}};
-    Scalar const weights[]{1, 1, 2, 2};
-    Scalar const uKnots[]{2, 2, 4, 4};
-    Scalar const vKnots[]{-1, -1, 2, 2};
-    auto* surface = createNurbsSurface(points, 2, 2, weights, uKnots, 4, vKnots, 4);
+    // Different degrees and control counts expose swapped axes during construction.
+    BRepFace face{};
+    face.uDegree = 1;
+    face.vDegree = 2;
+    face.ctrlpts = {{0, 0, 0}, {0, 1, 0}, {0, 2, 0}, {2, 0, 0}, {2, 1, 0}, {2, 2, 0}};
+    face.weights = {1, 1, 1, 2, 2, 2};
+    face.uknots = {2, 2, 4, 4};
+    face.vknots = {-1, -1, -1, 2, 2, 2};
+    auto surface = makeNurbsSurface(face).toDevice();
     require(surface != nullptr, "GGM NURBS creation failed");
     Scalar3* deviceResults = nullptr;
     checkCuda(cudaMalloc(&deviceResults, 18 * sizeof(Scalar3)));
-    evaluate<<<1, 3>>>(surface, deviceResults);
+    evaluate<<<1, 3>>>(surface.get(), deviceResults);
     Scalar3 results[18];
     checkCuda(cudaMemcpy(results, deviceResults, sizeof(results), cudaMemcpyDeviceToHost));
     auto nearRuntime = [](double actual, double expected) {
@@ -534,7 +556,6 @@ static void checkSurface() {
         nearRuntime(ggm::norm2(results[i * 6 + 4]), 0);
         nearRuntime(ggm::norm2(results[i * 6 + 5]), 0);
     }
-    NurbsSurface::destroy(surface);
     checkCuda(cudaFree(deviceResults));
 }
 
@@ -600,7 +621,7 @@ static void checkObbCoverage(std::vector<BRepFace> const& faces) {
         for (auto uv : face.uvs) {
             uvs.push_back({Scalar(uv.x), Scalar(uv.y)});
         }
-        auto* surface = createNurbsSurface(face);
+        auto surface = makeNurbsSurface(face).toDevice();
         require(surface != nullptr, "Cannot create sample surface for OBB validation");
         Scalar2* deviceUvs = nullptr;
         OrientedBox* deviceBoxes = nullptr;
@@ -612,13 +633,13 @@ static void checkObbCoverage(std::vector<BRepFace> const& faces) {
         checkCuda(cudaMemcpy(deviceUvs, uvs.data(), uvs.size() * sizeof(Scalar2), cudaMemcpyHostToDevice));
         checkCuda(
             cudaMemcpy(deviceBoxes, face.bvs.data(), face.bvs.size() * sizeof(OrientedBox), cudaMemcpyHostToDevice));
-        sampleObbCoverage<<<(sampleCount + 127u) / 128u, 128>>>(surface, deviceUvs, deviceBoxes, count, deviceExcess);
+        sampleObbCoverage<<<(sampleCount + 127u) / 128u, 128>>>(
+            surface.get(), deviceUvs, deviceBoxes, count, deviceExcess);
         std::vector<double> excess(sampleCount);
         checkCuda(cudaMemcpy(excess.data(), deviceExcess, excess.size() * sizeof(double), cudaMemcpyDeviceToHost));
         checkCuda(cudaFree(deviceUvs));
         checkCuda(cudaFree(deviceBoxes));
         checkCuda(cudaFree(deviceExcess));
-        NurbsSurface::destroy(surface);
         for (size_t t = 0; t < excess.size(); ++t) {
             if (!std::isfinite(excess[t]) || excess[t] > 0) {
                 throw std::runtime_error(

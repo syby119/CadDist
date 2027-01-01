@@ -1,7 +1,9 @@
 #pragma once
 
-#include <vector>
 #include "Type.h"
+
+#include <utility>
+#include <vector>
 
 struct BRepFace {
 public:
@@ -21,4 +23,7 @@ public:
     // for render purpose
     std::vector<float3> positions;
     std::vector<float3> normals;
+
+    // Check the array lengths before passing raw pointers to a GGM constructor.
+    std::pair<uint32_t, uint32_t> getControlPointCounts() const;
 };

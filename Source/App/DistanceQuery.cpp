@@ -8,6 +8,8 @@
 #include "Gpu/Buffer/Buffer.h"
 #include "Gpu/Utility.h"
 
+#include <GGM/Common/DeviceGeometry.h>
+
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -74,7 +76,7 @@ static ModelPatches assembleModelPatches(std::vector<BRepFace> const& faces) {
 
 struct DistanceQueryApp::GpuModel {
     // Keep the owners on the host so cleanup never has to download the pointer table.
-    std::vector<OwnedNurbsSurface> surfaces;
+    std::vector<ggm::DeviceGeometry<NurbsSurface>> surfaces;
     gpu::Buffer<NurbsSurface*> surfaceTable;
     ModelBvh bvh;
     ModelData view;
@@ -87,7 +89,7 @@ struct DistanceQueryApp::GpuModel {
         pointers.reserve(faces.size());
         surfaces.reserve(faces.size());
         for (auto const& face : faces) {
-            auto& surface = surfaces.emplace_back(createNurbsSurface(face));
+            auto& surface = surfaces.emplace_back(makeNurbsSurface(face).toDevice());
             if (!surface) {
                 throw std::runtime_error("Failed to create GPU surface for face " + std::to_string(face.tag));
             }
