@@ -22,7 +22,6 @@
 #include <type_traits>
 #include <utility>
 
-static_assert(std::is_same_v<NurbsSurface, ggm::TRationalBsplineSurface<Scalar4, Scalar3>>);
 static_assert(std::is_same_v<AlignedBox, ggm::TAlignedBox<float3>>);
 static_assert(std::is_same_v<OrientedBox, ggm::TOrientedBox<float3>>);
 static_assert(!std::is_copy_constructible_v<DistanceQueryApp>);
@@ -528,11 +527,21 @@ static void checkSurface() {
     BRepFace face{};
     face.uDegree = 1;
     face.vDegree = 2;
-    face.ctrlpts = {{0, 0, 0}, {0, 1, 0}, {0, 2, 0}, {2, 0, 0}, {2, 1, 0}, {2, 2, 0}};
+    // The last row's height rounds to 2 in FP32 and retains the offset in FP64.
+    constexpr double height = 2.0 + 0x1p-24;
+    face.ctrlpts = {{0, 0, 0}, {0, 1, 0}, {0, 2, 0}, {2, 0, height}, {2, 1, height}, {2, 2, height}};
     face.weights = {1, 1, 1, 2, 2, 2};
     face.uknots = {2, 2, 4, 4};
     face.vknots = {-1, -1, -1, 2, 2, 2};
-    auto surface = makeNurbsSurface(face).toDevice();
+    auto const host = makeNurbsSurface(face);
+    require(host.getUControlPointCount() == 2 && host.getVControlPointCount() == 3, "Swapped NURBS control counts");
+    require(host.getControlPointCount() == face.ctrlpts.size(), "NURBS control point count mismatch");
+    require(
+        host.getUKnotCount() == face.uknots.size() && host.getVKnotCount() == face.vknots.size(),
+        "NURBS knot count mismatch");
+    require(host.getPoint(4, 0.5).z == Scalar(height), "Host NURBS precision mismatch");
+
+    auto surface = host.toDevice();
     require(surface != nullptr, "GGM NURBS creation failed");
     Scalar3* deviceResults = nullptr;
     checkCuda(cudaMalloc(&deviceResults, 18 * sizeof(Scalar3)));
@@ -549,10 +558,12 @@ static void checkSurface() {
         double t = 0.5 * i;
         nearRuntime(results[i * 6].x, 4 * t / (1 + t));
         nearRuntime(results[i * 6].y, 1);
-        nearRuntime(results[i * 6].z, 0);
+        nearRuntime(results[i * 6].z, 2 * Scalar(height) * t / (1 + t));
         nearRuntime(results[i * 6 + 1].x, 2 / ((1 + t) * (1 + t)));
+        nearRuntime(results[i * 6 + 1].z, Scalar(height) / ((1 + t) * (1 + t)));
         nearRuntime(results[i * 6 + 2].y, 2.0 / 3.0);
         nearRuntime(results[i * 6 + 3].x, -2 / ((1 + t) * (1 + t) * (1 + t)));
+        nearRuntime(results[i * 6 + 3].z, -Scalar(height) / ((1 + t) * (1 + t) * (1 + t)));
         nearRuntime(ggm::norm2(results[i * 6 + 4]), 0);
         nearRuntime(ggm::norm2(results[i * 6 + 5]), 0);
     }
