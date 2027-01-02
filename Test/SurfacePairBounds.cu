@@ -542,7 +542,7 @@ static void powerCacheIsolationTest() {
     // At the u=4 edge the last control row gives z=3. A large first row
     // makes the power coefficients lose that offset by cancellation.
     auto patch = affine({0, 0, 3}, {0, 0, 0}, {0, 1, 0});
-    Scalar const far = std::ldexp(Scalar(1), std::numeric_limits<Scalar>::digits + 5);
+    Scalar const far = std::ldexp(Scalar(1), std::numeric_limits<NurbsSurface::CScalar>::digits + 5);
     for (int j = 0; j < 3; ++j) {
         patch.controls[j].z = far;
         patch.uvs[j].x = 4;
