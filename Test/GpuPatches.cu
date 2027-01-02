@@ -194,21 +194,25 @@ static void checkSurfaces() {
 
     ControlNet net{};
     net.u = net.v = {1, 2, false, {}};
-    net.poles = {{{0, 0, 0}, 1}, {{2, 0, 0}, 1}, {{0, 3, 0}, 1}, {{2, 3, 6}, 1}};
+    // CadUntrim must preserve this offset even when float distance queries round the height to 6.
+    constexpr double height = 6.0 + 0x1p-24;
+    net.poles = {{{0, 0, 0}, 1}, {{2, 0, 0}, 1}, {{0, 3, 0}, 1}, {{2, 3, height}, 1}};
     for (auto kind : {Kind::BezierSurface, Kind::BSplineSurface}) {
         bool bezier = kind == Kind::BezierSurface;
         if (!bezier) {
             net.u.knots = net.v.knots = {{0, 2}, {1, 2}};
         }
         net.poles[1].weight = net.poles[3].weight = 1;
-        add({kind, net}, bezier ? ggm::SurfaceType::Bezier : ggm::SurfaceType::Bspline, {0.5, 1.5, 0.75});
+        add({kind, net}, bezier ? ggm::SurfaceType::Bezier : ggm::SurfaceType::Bspline, {0.5, 1.5, height / 8});
         net.poles[1].weight = net.poles[3].weight = 3;
-        add({kind, net}, bezier ? ggm::SurfaceType::RationalBezier : ggm::SurfaceType::RationalBspline, {1, 1.5, 1.5});
+        add({kind, net},
+            bezier ? ggm::SurfaceType::RationalBezier : ggm::SurfaceType::RationalBspline,
+            {1, 1.5, height / 4});
     }
     // At u=0.25 the last span interpolates from the last pole back to the first.
     net.u = {1, 2, true, {{-0.5, 1}, {0, 1}, {1, 1}}};
     net.poles[1].weight = net.poles[3].weight = 1;
-    add({Kind::BSplineSurface, net}, ggm::SurfaceType::Bspline, {1.5, 1.5, 2.25});
+    add({Kind::BSplineSurface, net}, ggm::SurfaceType::Bspline, {1.5, 1.5, 3 * height / 8});
 
     GpuPatches gpu(model);
     std::vector<TPatch> patches(types.size());
