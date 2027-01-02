@@ -1,7 +1,7 @@
 # CadDist
 
 CadDist 在 GPU 上计算两个 IBrep2 模型的曲面最小距离，返回距离上下界、曲面点对和停止状态。
-代码基于 gCadDist 的提交 `3907525`，使用本仓库的 `Base/Gpu` 和 `Vendor/GGM`。
+代码基于 gCadDist 的提交 `3907525`，使用本仓库的 `Base/Gpu` 和 [GGM 0.7.0](Vendor/GGM)。
 
 **误差范围**　当前区间针对 IBrep2 保存的 UV 三角形在 NURBS 曲面上的像。
 文件没有原始裁剪环或参数曲线，`Converged` 仅表示在这个离散参数域上达到容差。
@@ -32,8 +32,9 @@ Linux 或 WSL2 可使用 `linux-gcc-release` 预设。Visual Studio 多配置生
 
 默认使用单精度、CUDA 架构 `86`。在配置时可用 `-DCADDIST_USE_DOUBLE=ON` 切换到双精度，
 用 `-DCMAKE_CUDA_ARCHITECTURES=native` 为本机 GPU 编译。
-读取 IBrep2 时，GGM 在 CPU 上按查询精度构造 NURBS 曲面并生成幂基系数，再通过 `toDevice()` 上传。
-计算距离上下界时，CadDist 直接对原始齐次控制点做 de Boor 求值。
+读取 IBrep2 时，GGM 在 CPU 上构造 NURBS 曲面并生成幂基系数，再通过 `toDevice()` 上传。
+控制点和节点的标量类型 `NurbsSurface::Scalar` 与幂基系数的标量类型 `NurbsSurface::CScalar`
+都跟随 `CADDIST_USE_DOUBLE`。局部优化使用幂基缓存，计算距离上下界时直接对原始齐次控制点做 de Boor 求值。
 
 ## 查询
 
@@ -88,7 +89,8 @@ CPU 文件记录保留 `reversed`。如需按 CadUntrim 的原始朝向复现某
 
 [GpuPatches](Include/App/GpuPatches.h) 将三类计算数据分别上传到设备。C、H 的
 [Bernstein 映射](Include/Geometry/BernsteinMap.h) 直接引用同一块显存中的各自系数段。
-上传时会按面创建双精度 GGM 曲面，并将放置矩阵应用于局部坐标系或控制点。
+上传时会按面创建 GGM 曲面，并将放置矩阵应用于局部坐标系或控制点。
+CadUntrim 的曲面和 B 样条幂基系数始终使用双精度，不受 `CADDIST_USE_DOUBLE` 影响。
 同一面的三角片共享一个设备曲面。上传后可释放 CPU 记录，所有使用指针的内核完成前须保留 `GpuPatches` 实例。
 
 ```cuda
@@ -131,7 +133,7 @@ if (surfaceType(patch.surface) == Plane::type) {
 }
 ```
 
-返回的点已在模型坐标系中。GGM 0.6.0 和 CadUntrim 的圆锥面都沿母线度量 `v`，可直接使用原始参数。
+返回的点已在模型坐标系中。GGM 和 CadUntrim 的圆锥面都沿母线度量 `v`，可直接使用原始参数。
 周期 B 样条按一个完整周期展开，跨周期求值时需将参数折回该周期。
 当前 `DistanceQueryApp` 仍以 IBrep2 为输入。
 
